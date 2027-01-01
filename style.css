@@ -53,6 +53,7 @@ a.card{color:inherit}
 .warn{color:var(--amber);font-weight:600;font-size:13px}
 .hero{background:var(--accent);color:var(--on-accent);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:8px}
 .hero .lbl{color:var(--on-accent);opacity:.85}
+.hero .sure{align-self:flex-start;background:var(--warnbg);color:var(--amber);font-weight:600;font-size:13px;padding:4px 8px;border-radius:6px}
 .hero .big{font-size:clamp(24px,7.5vw,36px);font-weight:600}
 .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}

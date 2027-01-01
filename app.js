@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = 'v28'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
+const APP_VERSION = 'v29'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -47,6 +47,7 @@ function openDB() {
 async function loadAll() {
   for (const s of ALL_STORES) S[s] = await rp(store(s, 'readonly').getAll());
   S.cfg = S.meta.find((m) => m.id === 'cfg') || { id: 'cfg', lastBackup: null, days: 7, groups: 10, snooze: 0, libMig: 0 };
+  S.mark = (S.meta.find((m) => m.id === 'mark') || { v: '' }).v;
 }
 const saveCfg = () => rp(store('meta', 'readwrite').put(S.cfg));
 
@@ -107,12 +108,22 @@ async function migrate() {
     await put('bullets', nb);
   }
 }
+/* Change mark (meta store, this device only): every save or delete of backed-up data writes a new random mark, in the same transaction as the data so the
+   two can't disagree. A backup remembers the mark its file was built from (cfg.backedMark), so "mark differs" = there is something new to back up. */
+function write(s, fn) {
+  const t = db.transaction([s, 'meta'], 'readwrite'), v = uid();
+  fn(t.objectStore(s));
+  t.objectStore('meta').put({ id: 'mark', v });
+  return new Promise((res, rej) => { t.oncomplete = () => { S.mark = v; res(); }; t.onerror = t.onabort = () => rej(t.error); });
+}
+// backedMark is missing until the first backup on v29: nothing is known about earlier edits, so that counts as changed.
+const unsaved = () => S.cfg.backedMark === undefined || S.cfg.backedMark !== S.mark;
 async function put(s, o) {
-  await rp(store(s, 'readwrite').put(o));
+  await write(s, (st) => st.put(o));
   const i = S[s].findIndex((x) => x.id === o.id);
   if (i >= 0) S[s][i] = o; else S[s].push(o);
 }
-async function del(s, id) { await rp(store(s, 'readwrite').delete(id)); S[s] = S[s].filter((x) => x.id !== id); }
+async function del(s, id) { await write(s, (st) => st.delete(id)); S[s] = S[s].filter((x) => x.id !== id); }
 const byId = (s, id) => S[s].find((x) => x.id === id);
 // Archived library items (bullets, powders, primers, cases; `archived` is true only when set, so old data and old exports read as active) are left out of every
 // pick-list. keepId keeps the item already chosen on a record being edited, so editing never silently swaps it.
@@ -121,7 +132,7 @@ const act = (list, keepId) => list.filter((x) => !x.archived || x.id === keepId)
 function buildExport() { // the one backup file, used by both Export (download) and Share backup
   const data = {};
   for (const s of STORES) data[s] = S[s];
-  return { json: JSON.stringify({ app: '308-load-dev-tracker', version: 10, exported: new Date().toISOString(), data }, null, 2), name: `load-dev-backup-${today()}.json` };
+  return { json: JSON.stringify({ app: '308-load-dev-tracker', version: 10, exported: new Date().toISOString(), data }, null, 2), name: `load-dev-backup-${today()}.json`, mark: S.mark };
 }
 /* Chrome (and every Chromium browser) refuses to share .json / application/json files: canShare says yes, then share() rejects with
    NotAllowedError "Permission denied". Plain text is on its allowed list, so on Chromium the same JSON text is shared as `<name>.txt`
@@ -133,30 +144,28 @@ function shareSupport(file) { // '' when this browser can share the file, otherw
   if (!navigator.canShare) return 'no canShare';
   try { return navigator.canShare({ files: [file] }) ? '' : 'browser refuses JSON files'; } catch (e) { return 'canShare error: ' + (e && e.name); }
 }
-async function markBackedUp() { S.cfg.lastBackup = Date.now(); S.cfg.snooze = 0; await saveCfg(); renderBanners(); }
+async function markBackedUp(mark) { S.cfg.lastBackup = Date.now(); S.cfg.backedMark = mark; S.cfg.snooze = 0; await saveCfg(); renderBanners(); }
 /* Share backup: the same file, handed to the phone's share sheet. The file is built synchronously inside the tap (no await before navigator.share),
    so the share call stays inside the user gesture. Only a completed share counts as a backup for the reminder; cancelling does not. */
 async function shareBackup() {
-  const { json, name } = buildExport();
+  const { json, name, mark } = buildExport();
   const file = shareFile(json, name);
   const why = shareSupport(file);
   if (why) { await exportData(); toast(`Sharing files is not supported here (${why}), so the backup was downloaded instead`); return; }
   try { await navigator.share({ files: [file] }); }
   catch (e) { toast(e && e.name === 'AbortError' ? 'Share cancelled. Backup not recorded.' : `Share failed (${(e && e.name) || 'error'}${e && e.message ? ': ' + e.message.slice(0, 80) : ''}). Use Export data instead.`); return; }
-  await markBackedUp();
+  await markBackedUp(mark);
   toast('Share completed. Backup recorded.');
 }
 async function exportData() {
-  const { json, name } = buildExport();
+  const { json, name, mark } = buildExport();
   const blob = new Blob([json], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  S.cfg.lastBackup = Date.now(); S.cfg.snooze = 0;
-  await saveCfg();
-  renderBanners();
+  await markBackedUp(mark);
   toast('Backup downloaded');
 }
 async function importData(file) {
@@ -174,7 +183,7 @@ async function importData(file) {
   await loadAll();
   await migrate(); // accepts v1 backups (no sessions) too
   draftPrune();
-  S.cfg.lastBackup = Date.now();
+  S.cfg.lastBackup = Date.now(); S.cfg.backedMark = S.mark;
   await saveCfg();
   toast('Import complete');
   render();
@@ -233,13 +242,14 @@ function combos(groups) {
     const ess = st.filter((s) => s.es !== null);
     const vs = st.filter((s) => s.vavg !== null);
     const vn = vs.reduce((a, s) => a + s.vn, 0);
+    const mrN = wn, mrGroups = mrs.length; // shots and groups actually behind the mean radius (the ones with X/Y)
     const mr = wn ? mrs.reduce((a, s) => a + s.mr * s.n, 0) / wn : null;
     const es = ess.length ? ess.reduce((a, s) => a + s.es, 0) / ess.length : null;
     return {
       ...c,
       nGroups: c.groups.length,
       nShots: c.groups.reduce((a, g) => a + g.shots.length, 0),
-      mr, es, mrMoa: moa(mr, c.distance), esMoa: moa(es, c.distance),
+      mr, mrN, mrGroups, es, mrMoa: moa(mr, c.distance), esMoa: moa(es, c.distance),
       vel: vn ? vs.reduce((a, s) => a + s.vavg * s.vn, 0) / vn : null,
       // pistol only: manually entered group sizes, simple average (not a precision metric) and how many groups had one
       gsN: c.groups.filter((g) => fin(g.groupSize)).length,
@@ -247,6 +257,23 @@ function combos(groups) {
     };
   }).sort((a, b) => (a.distance - b.distance) || (a.mr ?? 9e9) - (b.mr ?? 9e9)); // by distance, then best (smallest) mean radius
 }
+/* Confidence note for a ranked load (display only: never feeds ranking or the best pick). Two groups are enough to be ranked, but an average from few shots
+   moves a lot. Simulated 95% range in 5-shot groups: mean radius about +/-35% at 10 shots, +/-25% at 20; velocity SD about +/-45% and +/-30%. Counts only the shots behind the number
+   being ranked: shots with X/Y on a rifle, velocity readings on a pistol. */
+const SURE_SHOTS = 20;
+function confidence(c) {
+  const used = c.pistol ? c.groups.map((g) => g.shots.filter((s) => fin(s.v)).length).filter((n) => n > 0) : null;
+  const n = used ? used.reduce((a, x) => a + x, 0) : c.mrN, k = used ? used.length : c.mrGroups;
+  const more = n > 0 && n < SURE_SHOTS ? Math.ceil((SURE_SHOTS - n) / (n / k)) : 0;
+  const pl = (x, w) => `${x} ${w}${x === 1 ? '' : 's'}`;
+  return {
+    more,
+    count: `${pl(c.nGroups, 'group')} · ${pl(c.nShots, 'shot')}${n < c.nShots ? ` (${n} with ${c.pistol ? 'velocity' : 'X/Y'})` : ''}`,
+    note: more ? `Needs more groups: ~${more} more for ${SURE_SHOTS} shots` : ''
+  };
+}
+const sureWarn = (c) => { const { note } = confidence(c); return note ? `<div class="warn">${note}</div>` : ''; };
+const sureHero = (c) => { const { count, note } = confidence(c); return `<div class="mono">${count}</div>${note ? `<div class="sure">${note}</div>` : ''}`; };
 /* Sessions are explicit: several can share a date (barrel cleaned in between). Groups keep their logged order (ts). */
 const sessOf = (g) => byId('sessions', g.sessionId);
 const gdate = (g) => (sessOf(g) || {}).date || '—';
@@ -572,7 +599,7 @@ function comboRowPistol(c, best, rank) {
     <div class="grid4"><div><div class="lbl">Grp</div><span class="mono v">${c.nGroups}</span></div><div><div class="lbl">Shots</div><span class="mono v">${c.nShots}</span></div>
     <div><div class="lbl">Vel SD</div><span class="mono v">${fmt(vp.sd, 1)}</span></div><div><div class="lbl">Vel</div><span class="mono v">${fin(c.vel) ? Math.round(c.vel) : '—'}</span></div></div>
     <div class="muted">ES ${fmt(vp.es, 0)} fps (n=${vp.n} readings) · group size avg ${fmt(c.gsAvg, 2)}" / ${fmt(moa(c.gsAvg, c.distance), 2)} MOA (${c.gsN} of ${c.nGroups} groups)</div>
-    ${c.nGroups >= 2 ? '' : '<div class="warn">Not enough data yet — needs 2+ groups</div>'}<div class="muted">Tap to see its groups →</div></a>`;
+    ${c.nGroups >= 2 ? sureWarn(c) : '<div class="warn">Not enough data yet — needs 2+ groups</div>'}<div class="muted">Tap to see its groups →</div></a>`;
 }
 function comboRow(c, best, rank) {
   if (c.pistol) return comboRowPistol(c, best, rank);
@@ -582,7 +609,7 @@ function comboRow(c, best, rank) {
     <div class="grid4"><div><div class="lbl">Grp</div><span class="mono v">${c.nGroups}</span></div><div><div class="lbl">Shots</div><span class="mono v">${c.nShots}</span></div>
     <div><div class="lbl">MR</div><span class="mono v">${fmt(c.mr)}</span></div><div><div class="lbl">Vel</div><span class="mono v">${fin(c.vel) ? Math.round(c.vel) : '—'}</span></div></div>
     <div class="muted">MR ${fmt(c.mrMoa, 2)} MOA · ES ${fmt(c.es)}" / ${fmt(c.esMoa, 2)} MOA (average of each group's calculated ES) · MR weighted by shots</div>
-    ${ranked ? '' : '<div class="warn">Not enough data yet — needs 2+ groups</div>'}<div class="muted">Tap to see its groups →</div></a>`;
+    ${ranked ? sureWarn(c) : '<div class="warn">Not enough data yet — needs 2+ groups</div>'}<div class="muted">Tap to see its groups →</div></a>`;
 }
 
 /* The Current Best Load pick for a firearm (moved here unchanged so the firearm page and the inventory low-stock check use the same one).
@@ -612,12 +639,12 @@ function viewRifle(rid) {
     ? `<a class="hero" href="${comboHref(pb.c)}"><div class="lbl">Current best load · lowest velocity SD</div><div style="font-size:19px;font-weight:600">${esc(bl(pb.c.bulletId))} · ${esc(nm('powders', pb.c.powderId))}</div>
       <div class="mono">${pb.c.charge} gn · ${esc(nm('primers', pb.c.primerId))} · COAL ${pb.c.coal}" · ${pb.c.distance} yd</div>
       <div class="big mono">SD ${fmt(pb.vp.sd, 1)} fps</div><div class="mono">avg ${fin(pb.c.vel) ? Math.round(pb.c.vel) : '—'} fps · ES ${fmt(pb.vp.es, 0)} fps</div>
-      ${pb.c.gsAvg !== null ? `<div class="mono">group avg ${fmt(pb.c.gsAvg, 2)}" · ${fmt(moa(pb.c.gsAvg, pb.c.distance), 2)} MOA</div>` : ''}<div style="opacity:.85;font-size:13px">Tap to see its groups →</div></a>`
+      ${pb.c.gsAvg !== null ? `<div class="mono">group avg ${fmt(pb.c.gsAvg, 2)}" · ${fmt(moa(pb.c.gsAvg, pb.c.distance), 2)} MOA</div>` : ''}${sureHero(pb.c)}<div style="opacity:.85;font-size:13px">Tap to see its groups →</div></a>`
     : `<div class="hero"><div class="lbl">Current best load · lowest velocity SD</div><div style="font-size:19px;font-weight:600">${pcand.length ? 'No unflagged load qualifies yet' : 'Not enough data yet'}</div><div>${pcand.length ? 'Every load with 2+ groups has an issue logged on it.' : 'Needs 2+ groups with the exact same Bullet + Powder + Charge + Primer + COAL + Distance, with velocity readings.'}</div></div>`;
   main(`${archBanner(rid)}<div class="muted">${pistol ? 'Pistol · ' : ''}${esc(calName(r.caliberId))}${r.barrel ? ' · ' + r.barrel + ' in barrel' : ''}</div>
     ${pistol ? pHero : best ? `<a class="hero" href="${comboHref(best)}"><div class="lbl">Current best load · ${bd} yd</div><div style="font-size:19px;font-weight:600">${esc(bl(best.bulletId))} · ${esc(nm('powders', best.powderId))}</div>
       <div class="mono">${best.charge} gn · ${esc(nm('primers', best.primerId))} · ${best.jump} thou jump</div>
-      <div class="big mono">${fmt(best.mr)}"</div><div class="mono">MR ${fmt(best.mrMoa, 2)} MOA · ES ${fmt(best.esMoa, 2)} MOA</div><div style="opacity:.85;font-size:13px">Tap to see its groups →</div></a>`
+      <div class="big mono">${fmt(best.mr)}"</div><div class="mono">MR ${fmt(best.mrMoa, 2)} MOA · ES ${fmt(best.esMoa, 2)} MOA</div>${sureHero(best)}<div style="opacity:.85;font-size:13px">Tap to see its groups →</div></a>`
       : `<div class="hero"><div class="lbl">Current best load · ${bd} yd</div><div style="font-size:19px;font-weight:600">${qual.length ? 'No unflagged load qualifies yet' : 'Not enough data yet'}</div><div>${qual.length ? `Every load with 2+ groups at ${bd} yd has an issue logged on it.` : `Needs 2+ groups at the exact same Bullet + Powder + Charge + Primer + Jump at ${bd} yd. Other distances are on the Best Loads page.`}</div></div>`}
     ${lowLine(rid)}
     <div class="grid2"><div class="card"><div class="lbl">Shots logged</div><div class="mono v" style="font-size:30px">${t.shots}</div></div>
@@ -723,12 +750,12 @@ function viewCombo(rid, key) {
       <div><div class="lbl">Velocity ES</div><div class="big mono">${fmt(vp.es, 0)}</div><div class="mono">fps · avg ${fin(c.vel) ? Math.round(c.vel) : '—'}</div></div></div>
       <div>${c.nGroups} group${c.nGroups === 1 ? '' : 's'} · ${c.nShots} shots</div>
       <div class="mono">Group size avg ${fmt(c.gsAvg, 2)}" · ${fmt(moa(c.gsAvg, c.distance), 2)} MOA · ${c.gsN} of ${c.nGroups} groups had a size</div>
-      ${c.nGroups < 2 ? '<div style="font-weight:600">Not enough data yet — needs 2+ groups to rank</div>' : ''}</div>
+      ${c.nGroups < 2 ? '<div style="font-weight:600">Not enough data yet — needs 2+ groups to rank</div>' : confidence(c).note ? `<div class="sure">${confidence(c).note}</div>` : ''}</div>
       <div class="muted">Velocity SD and ES pool every shot that has a reading across the groups (Include = Y only). Group size is a simple average of the manual sizes at this distance, not a precision metric.${excl ? ` ${excl} excluded group${excl === 1 ? ' is' : 's are'} shown dimmed below.` : ''}</div>`
     : c ? `<div class="hero"><div class="grid2"><div><div class="lbl">Pooled mean radius</div><div class="big mono">${fmt(c.mr)}"</div><div class="mono">${fmt(c.mrMoa, 2)} MOA</div></div>
       <div><div class="lbl">Avg ES</div><div class="big mono">${fmt(c.es)}"</div><div class="mono">${fmt(c.esMoa, 2)} MOA</div></div></div>
       <div>${c.nGroups} group${c.nGroups === 1 ? '' : 's'} · ${c.nShots} shots · avg velocity ${fin(c.vel) ? Math.round(c.vel) : '—'} fps</div>
-      ${c.nGroups < 2 ? '<div style="font-weight:600">Not enough data yet — needs 2+ groups to rank</div>' : ''}</div>`
+      ${c.nGroups < 2 ? '<div style="font-weight:600">Not enough data yet — needs 2+ groups to rank</div>' : confidence(c).note ? `<div class="sure">${confidence(c).note}</div>` : ''}</div>`
       : '<div class="card warn">Every group of this load is excluded from analysis, so there are no pooled stats.</div>'}
     ${pistol ? '' : `<div class="muted">Pooled mean radius is weighted by shots and counts only groups with Include = Y. ES is the average of each group's calculated ES.${excl ? ` ${excl} excluded group${excl === 1 ? ' is' : 's are'} shown dimmed below.` : ''}</div>`}
     <h2>All groups with this load</h2>
@@ -775,7 +802,7 @@ const laItems = (cs) => cs.map((c) => ({ c, vp: velPool(c) }));
 function laTable(items, bestId) {
   const th = (k, l) => `<th><button type="button" class="thb${LA.sort === k ? ' on' : ''}" data-act="la-sort" data-v="${k}">${l}${LA.sort === k ? ' ▲' : ''}</button></th>`;
   const rows = items.slice().sort(laSorts[LA.sort]).map(({ c, vp }) => `<tr data-act="go" data-href="${comboHref(c)}">
-      <td><a href="${comboHref(c)}"><b>${c.charge}</b> gn${c === bestId ? ' <span class="tag g">best MR</span>' : ''}${comboFlagged(c) ? ' <span class="tag r">Issue</span>' : ''}</a><small>${esc(nm('primers', c.primerId))} · ${c.jump} thou</small></td>
+      <td><a href="${comboHref(c)}"><b>${c.charge}</b> gn${c === bestId ? ` <span class="tag g">best MR</span>${confidence(c).more ? ' <span class="tag a">needs more groups</span>' : ''}` : ''}${comboFlagged(c) ? ' <span class="tag r">Issue</span>' : ''}</a><small>${esc(nm('primers', c.primerId))} · ${c.jump} thou</small></td>
       <td>${fmt(c.mr)}<small>n=${c.groups.reduce((a, g) => a + gstats(g).n, 0)} · ${fmt(c.mrMoa, 2)} MOA</small></td>
       <td>${fmt(vp.sd, 1)}<small>n=${vp.n}</small></td>
       <td>${fmt(vp.es, 0)}<small>n=${vp.n}</small></td>
@@ -833,7 +860,7 @@ function laPanel(title, items, d) {
       <div class="mono v">${c.charge} gn</div><div class="muted">${esc(nm('primers', c.primerId))} · ${c.jump} thou</div>
       <div class="kv"><span>MR</span><b>${fmt(c.mr)}</b></div><div class="muted" style="text-align:right">n=${c.groups.reduce((a, g) => a + gstats(g).n, 0)} · ${fmt(c.mrMoa, 2)} MOA</div>
       <div class="kv"><span>Vel SD</span><b>${fmt(vp.sd, 1)}</b></div><div class="kv"><span>Vel ES</span><b>${fmt(vp.es, 0)}</b></div><div class="muted" style="text-align:right">n=${vp.n} shots with velocity</div>
-      <div class="kv"><span>Groups</span><b>${c.nGroups}</b></div><div class="muted" style="text-align:right">${c.nShots} shots</div>
+      <div class="kv"><span>Groups</span><b>${c.nGroups}</b></div><div class="muted" style="text-align:right">${c.nShots} shots</div>${sureWarn(c)}
       <a class="btn sm" href="${comboHref(c)}">See groups</a></div>`;
   }
   return `<div class="card"><b>${esc(title)}</b><div class="warn">${ranked.length ? 'No unflagged load qualifies yet' : 'Not enough data yet'}</div>
@@ -2521,11 +2548,11 @@ function viewSettings() {
     <button class="btn" data-act="import">Import data</button>
     <div class="muted">Share backup opens your phone's share sheet (email, Files, a cloud drive). Sharing can't confirm the file arrived: the reminder resets when you finish the share sheet, not when the file is delivered. Cancelling it changes nothing. Where sharing files isn't available it downloads instead. On Chrome the shared file ends in .json.txt, because Chrome won't share .json files. Import data opens it the same.</div>
     <div class="muted" id="share-diag">${esc((() => { const w = shareSupport(shareFile('{}', 'x.json')); return w ? 'File sharing on this device: not available (' + w + ').' : 'File sharing on this device: available.'; })())}</div>
-    <div class="muted">${S.cfg.lastBackup ? 'Last backup: ' + new Date(S.cfg.lastBackup).toLocaleString() : 'No backup made yet.'}</div>
+    <div class="muted">${S.cfg.lastBackup ? 'Last backup: ' + new Date(S.cfg.lastBackup).toLocaleString() + (S.cfg.backedMark === undefined ? '' : unsaved() ? ' · changes since then' : ' · nothing new since then') : 'No backup made yet.'}</div>
     <div class="lbl" style="margin-top:6px">Remind me after</div>
     <div class="grid2"><div class="f"><label class="lbl" for="bk-days">Days</label><input class="in m" id="bk-days" inputmode="numeric" value="${S.cfg.days}"></div>
     <div class="f"><label class="lbl" for="bk-groups">New groups</label><input class="in m" id="bk-groups" inputmode="numeric" value="${S.cfg.groups}"></div></div>
-    <div class="muted">Whichever comes first. Set either to 0 to turn that trigger off.</div>
+    <div class="muted">Whichever comes first, and only when something has changed since your last backup. Set either to 0 to turn that trigger off.</div>
     <input type="file" id="imp" accept="application/json,.json,text/plain,.txt" hidden>
     <div class="muted" id="persist"></div>
     <h2>ABOUT</h2>
@@ -2618,9 +2645,10 @@ function backupDue() {
   const c = S.cfg;
   if (!S.groups.length || Date.now() < (c.snooze || 0)) return null;
   if (!c.lastBackup) return 'You have data on this device but have never backed it up.';
+  if (!unsaved()) return null; // nothing changed since the last backup, however old it is
   const days = (Date.now() - c.lastBackup) / 864e5;
   const fresh = S.groups.filter((g) => g.ts > c.lastBackup).length;
-  if (c.days > 0 && days >= c.days) return `Last backup was ${Math.floor(days)} days ago.`;
+  if (c.days > 0 && days >= c.days) return `Last backup was ${Math.floor(days)} days ago${c.backedMark === undefined ? '' : ', and your data has changed since'}.`;
   if (c.groups > 0 && fresh >= c.groups) return `${fresh} groups logged since your last backup.`;
   return null;
 }
