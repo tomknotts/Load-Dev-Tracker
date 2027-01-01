@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = 'v27'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
+const APP_VERSION = 'v28'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -173,6 +173,7 @@ async function importData(file) {
   await new Promise((res, rej) => { t.oncomplete = res; t.onerror = () => rej(t.error); });
   await loadAll();
   await migrate(); // accepts v1 backups (no sessions) too
+  draftPrune();
   S.cfg.lastBackup = Date.now();
   await saveCfg();
   toast('Import complete');
@@ -1649,6 +1650,85 @@ function issueWarn(rid, gid) {
   box.innerHTML = fl.length ? `<div class="card flagbox"><div class="lbl" style="color:inherit">Warning · issue logged on this load</div>${fl.map(flagLine).join('')}</div>` : '';
 }
 
+/* ---------- drafts: a half-entered group survives Back, a reload or the phone closing the app ----------
+   One draft per session (new group) and one per group being edited, written on every change and removed once the group is saved. Kept in
+   localStorage because its writes finish at once (an IndexedDB write can be cut off by a reload). On this device only, never in a backup. */
+const DRAFT = 'draft:'; // full keys: draft:add:<sessionId> and draft:edit:<groupId>
+let DR = null; // the group form now showing: { form, key, base, clean }
+const draftGet = (key) => { try { const d = JSON.parse(localStorage.getItem(key)); return d && d.f && d.ts ? d : null; } catch (e) { return null; } };
+const draftDrop = (key) => { try { localStorage.removeItem(key); } catch (e) { /* no storage, so no draft either */ } };
+function draftList() { // newest first; rifleId is undefined when the session or group is gone
+  let keys = [];
+  try { keys = Object.keys(localStorage).filter((k) => k.startsWith(DRAFT)); } catch (e) { /* no storage */ }
+  return keys.map((key) => {
+    const [, kind, id] = key.split(':'), o = byId(kind === 'edit' ? 'groups' : 'sessions', id), d = draftGet(key);
+    return { key, kind, id, ts: d ? d.ts : 0, rifleId: d && o ? o.rifleId : undefined, se: o && (kind === 'edit' ? sessOf(o) : o) };
+  }).sort((a, b) => b.ts - a.ts);
+}
+const draftPrune = () => draftList().filter((d) => !d.rifleId).forEach((d) => draftDrop(d.key)); // only right after loading, when S is known to be current
+function draftWhen(ts) {
+  const d = new Date(ts), t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return (d.toDateString() === new Date().toDateString() ? 'today' : d.toLocaleDateString([], { month: 'short', day: 'numeric' })) + ' at ' + t;
+}
+function draftRead(form) { // everything typed or picked on the form, as text
+  const f = {}, radio = {};
+  $$('[id^="f-"]', form).forEach((i) => { if (i.type !== 'checkbox') f[i.id] = i.value; });
+  $$('input[type=radio]:checked', form).forEach((i) => { radio[i.name] = i.value; });
+  return { f, radio, shots: $$('#shots tr', form).map((tr) => ['.sv', '.sx', '.sy'].map((c) => ($(c, tr) || {}).value || '')) };
+}
+function draftFill(form, d) {
+  const lib = { 'f-bullet': 'bullets', 'f-powder': 'powders', 'f-primer': 'primers', 'f-case': 'cases' };
+  for (const [id, v] of Object.entries(d.f)) {
+    const i = $('#' + id, form); if (!i) continue;
+    const x = lib[id] && byId(lib[id], v); // picked from "show all", or archived since: not in the list, so add it
+    if (x && ![...i.options].some((o) => o.value === v)) i.add(new Option(x.name + (fin(x.weight) ? ' ' + x.weight + ' gn' : ''), v));
+    i.value = v; // an item deleted since leaves the list unpicked, and Save then asks for it
+  }
+  for (const [name, v] of Object.entries(d.radio || {})) $$(`input[name="${name}"]`, form).forEach((i) => { i.checked = i.value === v; });
+  const body = $('#shots', form), shots = d.shots || [], typed = (el) => el.dispatchEvent(new Event('input', { bubbles: true }));
+  if (form.dataset.pistol) typed($('#f-nshots', form)); // the pistol form redraws its velocity boxes
+  else {
+    while (body.rows.length < shots.length) body.insertAdjacentHTML('beforeend', shotRow(body.rows.length));
+    while (body.rows.length > Math.max(1, shots.length)) body.deleteRow(-1);
+  }
+  $$('#shots tr', form).forEach((tr, i) => ['.sv', '.sx', '.sy'].forEach((c, k) => {
+    const el = $(c, tr); if (!el || !shots[i]) return;
+    el.value = shots[i][k] || '';
+    if (form.dataset.pistol) typed(el); // the pistol form keeps its own copy of the velocities
+  }));
+  form.dispatchEvent(new Event('change')); // refresh the issue box, preview and warnings
+}
+function draftStart(key, g0) { // called once the form is on the page with its normal starting values
+  const form = $('#gform'), base = g0 ? JSON.stringify(g0) : '', clean = JSON.stringify(draftRead(form)), d = draftGet(key);
+  if (d) {
+    draftFill(form, d);
+    if (JSON.stringify(draftRead(form)) === clean) draftDrop(key); // nothing in it that isn't already there
+    else form.insertAdjacentHTML('beforebegin', `<div class="card excl" id="draft-note"><b>${g0 ? 'Your unsaved changes are back' : 'Your unfinished group is back'}</b>
+      <div class="muted">Last changed ${esc(draftWhen(d.ts))}. Not saved until you tap Save group.${g0 && d.base !== base ? ' The saved group has changed since then, so check every field.' : ''}</div>
+      <button type="button" class="btn sm" data-act="draft-discard" data-k="${esc(key)}">${g0 ? 'Discard changes' : 'Discard and start over'}</button></div>`);
+  }
+  DR = { form, key, base, clean };
+  form.addEventListener('input', draftSave);
+  form.addEventListener('change', draftSave);
+}
+function draftSave() {
+  if (!DR || DR.form !== $('#gform')) return;
+  const now = draftRead(DR.form);
+  if (JSON.stringify(now) === DR.clean) { draftDrop(DR.key); return; }
+  try { localStorage.setItem(DR.key, JSON.stringify({ ts: Date.now(), base: DR.base, ...now })); } catch (e) { /* storage off or full: the form works as before */ }
+}
+function draftDone() { if (DR) draftDrop(DR.key); DR = null; } // the group is saved
+function draftDiscard(key) {
+  if (!confirm('Discard what you entered? This cannot be undone.')) return;
+  draftDrop(key); DR = null;
+  render();
+}
+function draftBanner() {
+  const l = draftList().filter((d) => d.rifleId && !isArch(d.rifleId)), d = l[0];
+  if (!d) return '';
+  return `<div class="banner warnb"><span>${d.kind === 'edit' ? 'Unsaved changes to a group' : 'Unfinished group'}: ${esc(nm('rifles', d.rifleId))}${d.se ? ', ' + esc(sessionLabel(d.se)) : ''}.${l.length > 1 ? ` ${l.length - 1} more after this.` : ''}</span><a class="btn sm dark" href="#/${d.kind}/${esc(d.id)}">Continue</a><button class="btn sm" data-act="draft-discard" data-k="${esc(d.key)}">Discard</button></div>`;
+}
+
 /* Pistol group form: no X/Y, bullseye, jump or calculated spread. Explicit shot count with one velocity box per shot (a blank reading still counts as a shot),
    one manual group size, and COAL (required: it is part of the pistol combo key). */
 const vRow = (i, val) => `<tr data-i="${i}"><td class="mono" style="width:24px;padding:0"><b>${i + 1}</b></td><td class="cell"><input class="in m sv" inputmode="decimal" aria-label="Shot ${i + 1} velocity (fps)" placeholder="fps" value="${esc(val ?? '')}" autocomplete="off"></td></tr>`;
@@ -1731,6 +1811,7 @@ function viewGroupFormPistol(rid, gid, fromId, sid) {
   form.onsubmit = (e) => { e.preventDefault(); saveGroupPistol(rid, gid, g0, shotsNow()); };
   issueSync();
   pv();
+  draftStart(DRAFT + (g0 ? 'edit:' + gid : 'add:' + sid), g0);
 }
 async function saveGroupPistol(rid, gid, g0, shots) {
   const sessionId = $('#f-session').value;
@@ -1751,6 +1832,7 @@ async function saveGroupPistol(rid, gid, g0, shots) {
   };
   if (!g.bulletId || !g.powderId || !g.primerId) return toast('Pick bullet, powder and primer');
   await put('groups', g);
+  draftDone();
   requestPersist(); // ask the browser to keep this data (some browsers only grant it after real use)
   if (g0 && navIdx > 0) history.back();
   else navTo('#/group/' + g.id, true);
@@ -1822,6 +1904,7 @@ function viewGroupForm(rid, gid, fromId, sid) {
   issueSync();
   preview();
   issueWarn(rid, gid);
+  draftStart(DRAFT + (g0 ? 'edit:' + gid : 'add:' + sid), g0);
 }
 
 function readShots() {
@@ -1862,6 +1945,7 @@ async function saveGroup(rid, gid, g0) {
   };
   if (!g.bulletId || !g.powderId || !g.primerId) return toast('Pick bullet, powder and primer');
   await put('groups', g);
+  draftDone();
   requestPersist(); // ask the browser to keep this data (some browsers only grant it after real use)
   if (g0 && navIdx > 0) history.back(); // editing: return to the group page we came from (re-rendered with the new numbers)
   else navTo('#/group/' + g.id, true);
@@ -1870,6 +1954,7 @@ async function deleteGroup(id) {
   const g = byId('groups', id);
   if (!g || !confirm('Delete this group? This cannot be undone.')) return;
   await del('groups', id);
+  draftDrop(DRAFT + 'edit:' + id);
   navTo('#/rifle/' + g.rifleId, true); // the deleted group's page must not stay in history
 }
 
@@ -2545,6 +2630,7 @@ function renderBanners() {
   const onForm = /^#\/(add|edit)\//.test(location.hash); // never nag mid-entry
   const due = onForm ? null : backupDue();
   box.innerHTML = (updateWorker ? `<div class="banner"><span>Update available</span><button class="btn sm dark" data-act="apply-update">Reload &amp; update</button></div>` : '')
+    + (onForm ? '' : draftBanner())
     + (due ? `<div class="banner warnb"><span>${esc(due)} Back up now.</span><button class="btn sm dark" data-act="export">Backup Now</button><button class="btn sm dark" data-act="share">Share</button><button class="btn sm" data-act="snooze">Later</button></div>` : '');
 }
 function initUpdates() {
@@ -2609,17 +2695,18 @@ document.addEventListener('click', (e) => {
   else if (a === 'export') exportData();
   else if (a === 'share') shareBackup();
   else if (a === 'import') $('#imp').click();
+  else if (a === 'draft-discard') draftDiscard(t.dataset.k);
   else if (a === 'pm-open') photoStart();
   else if (a === 'pm-take') $('#pm-cam').click();
   else if (a === 'pm-choose') $('#pm-pick').click();
   else if (a === 'pm-again') photoAgain();
-  else if (a === 'add-shot') { const tb = $('#shots'); tb.insertAdjacentHTML('beforeend', shotRow(tb.rows.length)); $$('#shots tr:last-child .sv')[0].focus(); }
-  else if (a === 'rm-shot') { const tb = $('#shots'); if (tb.rows.length > 1) { tb.deleteRow(-1); preview(); } }
+  else if (a === 'add-shot') { const tb = $('#shots'); tb.insertAdjacentHTML('beforeend', shotRow(tb.rows.length)); $$('#shots tr:last-child .sv')[0].focus(); draftSave(); }
+  else if (a === 'rm-shot') { const tb = $('#shots'); if (tb.rows.length > 1) { tb.deleteRow(-1); preview(); draftSave(); } }
   else if (a === 'sign') {
     const inp = t.previousElementSibling;
     const v = inp.value.trim();
     inp.value = v.startsWith('-') ? v.slice(1) : '-' + v;
-    inp.focus(); preview();
+    inp.focus(); preview(); draftSave();
   }
 });
 document.addEventListener('input', (e) => {
@@ -2726,6 +2813,7 @@ function requestPersist() {
     db = await openDB();
     await loadAll();
     await migrate();
+    draftPrune();
     requestPersist();
   } catch (e) {
     main(`<div class="card"><b>Storage unavailable.</b><div class="muted">${esc(e.message)}. This app needs IndexedDB (not private-browsing mode).</div></div>`);
