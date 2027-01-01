@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = 'v26'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
+const APP_VERSION = 'v27'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -537,6 +537,16 @@ function rifleForm(r) {
   } : null);
 }
 
+/* Rifle groups: a yellow warning or a red flag while the calculated ES and the manual ES differ by more than the limits in Settings. Worked out each
+   time the group is shown, never stored, so correcting either number clears it. Groups left out of analysis (Include = N, e.g. a scope tracking
+   test) are not checked. It is not an Issue: Include, averages and rankings are untouched. */
+function esCheck(g) {
+  if (isPistol(g.rifleId) || g.include === false) return null;
+  const pts = g.shots.map((p, i) => ({ x: p.x, y: p.y, i })).filter((p) => fin(p.x) && fin(p.y));
+  const f = Measure.farthest(pts), gap = f && Measure.esGap(f.d, g.esManual, photoTol(), photoRed());
+  return gap ? { ...gap, es: f.d, a: pts[f.i].i, b: pts[f.j].i } : null;
+}
+const esCheckText = (g, c) => `Your manual ES is ${fmt(g.esManual)}" and the X/Y give ${fmt(c.es)}", a difference of ${fmt(c.d)}". Check shots ${c.a + 1} and ${c.b + 1}, or the manual reading.`;
 const comboHref = (c) => `#/combo/${c.groups[0].rifleId}/${encodeURIComponent(c.key)}`;
 // Pistol groups have no X/Y, so their card shows the manual group size (and its MOA) plus velocity stats instead of mean radius / ES.
 function groupCardPistol(g, s, showSess, hl) {
@@ -546,10 +556,10 @@ function groupCardPistol(g, s, showSess, hl) {
     <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px"><div><div class="lbl">Size</div><span class="mono v">${fmt(g.groupSize, 2)}</span></div><div><div class="lbl">MOA</div><span class="mono v">${fmt(moa(g.groupSize, g.distance), 2)}</span></div><div><div class="lbl">Vel</div><span class="mono v">${fin(s.vavg) ? Math.round(s.vavg) : '—'}</span></div><div><div class="lbl">SD</div><span class="mono v">${fmt(s.vsd, 1)}</span></div><div><div class="lbl">Shots</div><span class="mono v">${s.total}</span></div></div></a>`;
 }
 function groupCard(g, showSess, hl) {
-  const s = gstats(g);
+  const s = gstats(g), ec = esCheck(g);
   if (isPistol(g.rifleId)) return groupCardPistol(g, s, showSess, hl);
   return `<a class="card ${g.issue === true ? 'flag' : g.include === false ? 'excl' : ''}${hl ? ' hl' : ''}" href="#/group/${g.id}">
-    <div class="row sb"><b>${esc(nm('powders', g.powderId))} ${g.charge} gn</b><span class="row" style="gap:6px">${hl ? '<span class="tag g">from here</span>' : ''}${g.issue === true ? '<span class="tag r">Issue</span>' : g.include === false ? '<span class="tag a">Excluded</span>' : ''}${g.reference ? '<span class="tag g">Ref</span>' : ''}</span></div>
+    <div class="row sb"><b>${esc(nm('powders', g.powderId))} ${g.charge} gn</b><span class="row" style="gap:6px">${hl ? '<span class="tag g">from here</span>' : ''}${ec ? `<span class="tag ${ec.red ? 'r' : 'a'}">${ec.red ? 'ES way off' : 'Check ES'}</span>` : ''}${g.issue === true ? '<span class="tag r">Issue</span>' : g.include === false ? '<span class="tag a">Excluded</span>' : ''}${g.reference ? '<span class="tag g">Ref</span>' : ''}</span></div>
     <div class="muted">${showSess && sessOf(g) ? esc(sessionLabel(sessOf(g))) + ' · ' : ''}${esc(bl(g.bulletId))} · ${esc(nm('primers', g.primerId))} · ${g.jump} thou · ${fin(g.distance) ? g.distance + ' yd' : 'no distance'} · RSC ${roundsSinceClean(g) ?? '—'}</div>
     <div class="grid4"><div><div class="lbl">MR</div><span class="mono v">${fmt(s.mr)}</span></div><div><div class="lbl">MR MOA</div><span class="mono v">${fmt(moa(s.mr, g.distance), 2)}</span></div><div><div class="lbl">ES</div><span class="mono v">${fmt(s.es)}</span></div><div><div class="lbl">Shots</div><span class="mono v">${s.total}</span></div></div></a>`;
 }
@@ -1454,7 +1464,7 @@ function histForm(rid, h) {
   h ? async () => { if (!confirm('Delete this entry?')) return false; await del('hist', h.id); return true; } : null);
 }
 
-function plotSVG(g, s) {
+function plotSVG(g, s, ec) { // ec = the ES check, when it warns: a line joins the two shots to look at
   const pts = g.shots.filter((p) => fin(p.x) && fin(p.y));
   if (!pts.length) return '';
   let E = Math.max(0.5, ...pts.map((p) => Math.max(Math.abs(p.x), Math.abs(p.y)))) * 1.15;
@@ -1466,6 +1476,7 @@ function plotSVG(g, s) {
     ${rings.map((r) => `<circle cx="0" cy="0" r="${r}" fill="none" style="stroke:var(--line)" stroke-width="${E / 200}"/>`).join('')}
     <line x1="${-E}" y1="0" x2="${E}" y2="0" style="stroke:var(--line2)" stroke-width="${E / 200}"/><line x1="0" y1="${-E}" x2="0" y2="${E}" style="stroke:var(--line2)" stroke-width="${E / 200}"/>
     ${pts.map((p, i) => `<circle cx="${p.x}" cy="${-p.y}" r="${rad}" style="fill:var(--accent);fill-opacity:.45;stroke:var(--accent-text)" stroke-width="${E / 250}"/><text x="${p.x}" y="${-p.y + E / 60}" font-size="${E / 22}" text-anchor="middle" style="fill:var(--ink)">${g.shots.indexOf(p) + 1}</text>`).join('')}
+    ${ec ? `<line x1="${g.shots[ec.a].x}" y1="${-g.shots[ec.a].y}" x2="${g.shots[ec.b].x}" y2="${-g.shots[ec.b].y}" style="stroke:var(${ec.red ? '--red' : '--amber'})" stroke-width="${E / 90}" stroke-dasharray="${E / 30}"/>` : ''}
     ${s.cx !== null ? `<path d="M${s.cx - E / 25} ${-s.cy}H${s.cx + E / 25}M${s.cx} ${-s.cy - E / 25}V${-s.cy + E / 25}" style="stroke:var(--red)" stroke-width="${E / 90}"/>` : ''}
     <circle cx="0" cy="0" r="${E / 60}" style="fill:var(--ink)"/></svg>
     <div class="muted">Plot: rings every 0.25" from point of aim · red cross = group center · circles drawn at bullet diameter.</div>`;
@@ -1507,7 +1518,7 @@ function viewGroup(gid) {
   const g = byId('groups', gid);
   if (!g) return viewHome();
   if (isPistol(g.rifleId)) return viewGroupPistol(g);
-  const s = gstats(g);
+  const s = gstats(g), ec = esCheck(g);
   const se = sessOf(g) || {};
   bar(back('#/session/' + g.sessionId + '?g=' + gid, 'Session'), 'Group · ' + gdate(g), isArch(g.rifleId) ? '' : `<a class="r" href="#/edit/${gid}">Edit</a>`, g.rifleId);
   const sess = groupsOf(g.sessionId);
@@ -1516,9 +1527,10 @@ function viewGroup(gid) {
     ${caseLine(g)}
     <div class="row" style="margin-top:6px">${g.include === false ? '<span class="tag a">Excluded from analysis</span>' : '<span class="tag g">Included</span>'}${g.reference ? '<span class="tag g">Reference group</span>' : ''}</div></div>
     ${issueBox(g)}
+    ${ec ? `<div class="card ${ec.red ? 'flag' : 'excl'}"><b>${ec.red ? 'ES is way off' : "ES doesn't match"}</b><div>${esCheckText(g, ec)}</div></div>` : ''}
     <div class="hero"><div class="grid2"><div><div class="lbl">Mean radius</div><div class="big mono">${fmt(s.mr)}"</div><div class="mono">${fmt(moa(s.mr, g.distance), 2)} MOA</div></div><div><div class="lbl">ES (center)</div><div class="big mono">${fmt(s.es)}"</div><div class="mono">${fmt(moa(s.es, g.distance), 2)} MOA</div></div></div>
       <div style="opacity:.85;font-size:13px">at ${fin(g.distance) ? g.distance + ' yd' : '— (set a distance to see MOA)'}</div></div>
-    ${plotSVG(g, s)}
+    ${plotSVG(g, s, ec)}
     <div class="card"><div class="lbl">Extreme spread</div>
       <div class="kv"><span>Calculated, center-to-center</span><b>${fmt(s.es)}"</b></div>
       <div class="kv"><span>Calculated, in MOA</span><b>${fmt(moa(s.es, g.distance), 2)}</b></div>
@@ -1816,17 +1828,18 @@ function readShots() {
   return $$('#shots tr').map((tr) => ({ v: num($('.sv', tr).value), x: num($('.sx', tr).value), y: num($('.sy', tr).value) }))
     .filter((s) => s.v !== null || s.x !== null || s.y !== null);
 }
+const formIncluded = (form = document) => { const r = $('input[name=inc]:checked', form); return !r || r.value === '1'; };
 function preview() {
   const box = $('#preview'); if (!box) return;
-  const g = { bulletId: $('#f-bullet').value, shots: readShots() };
-  const s = gstats(g);
+  const g = { bulletId: $('#f-bullet').value, shots: readShots(), esManual: num($('#f-esm').value), include: formIncluded() };
+  const s = gstats(g), ec = esCheck(g);
   box.innerHTML = `<div class="lbl">Live preview</div><div class="grid3">
     <div><div class="lbl">Mean rad</div><span class="mono v">${fmt(s.mr)}"</span></div>
     <div><div class="lbl">ES ctr</div><span class="mono v">${fmt(s.es)}"</span></div>
     <div><div class="lbl">Avg vel</div><span class="mono v">${fin(s.vavg) ? s.vavg.toFixed(0) : '—'}</span></div></div>
     <div class="grid3"><div><div class="lbl">MR MOA</div><span class="mono v">${fmt(moa(s.mr, num($('#f-dist').value)), 2)}</span></div>
     <div><div class="lbl">ES MOA</div><span class="mono v">${fmt(moa(s.es, num($('#f-dist').value)), 2)}</span></div></div>
-    <div class="muted">${s.n} shot${s.n === 1 ? '' : 's'} with X/Y · ${s.vn} with velocity${s.n === 1 ? ' · mean radius needs 2+ shots' : ''}</div>`;
+    <div class="muted">${s.n} shot${s.n === 1 ? '' : 's'} with X/Y · ${s.vn} with velocity${s.n === 1 ? ' · mean radius needs 2+ shots' : ''}</div>${ec ? `<div class="warn"${ec.red ? ' style="color:var(--red)"' : ''}>${ec.red ? 'ES is way off. ' : ''}${esCheckText(g, ec)} You can still save.</div>` : ''}`;
 }
 async function saveGroup(rid, gid, g0) {
   const sessionId = $('#f-session').value;
@@ -1864,7 +1877,9 @@ async function deleteGroup(id) {
    A full-screen view over the group form: mark the grid, mark the point of aim (rifle only), drag one dot per shot onto its hole.
    The math is in measure.js. The photo lives only in memory, and only while the form is open. Nothing is stored here:
    "Use these" fills in the form, and the form's own Save group button does the saving. */
-const photoTol = () => { const p = S.prefs.find((x) => x.id === 'photo'); return p && fin(p.tol) && p.tol >= 0 ? p.tol : 0.05; };
+const ES_WARN = 0.075, ES_RED = 0.25; // inches: default limits for a yellow ES warning and a red ES flag. Normal hand-measuring error is well under the first
+const photoPref = (k, d) => { const p = S.prefs.find((x) => x.id === 'photo'); return p && fin(p[k]) && p[k] >= 0 ? p[k] : d; };
+const photoTol = () => photoPref('tol', ES_WARN), photoRed = () => photoPref('red', ES_RED);
 const PM_MAX = 3000; // longest photo side kept, in pixels
 let PM = null;     // the open photo view
 let pmLast = null; // the last measurement used on the form now showing, so its photo can be adjusted again
@@ -2011,9 +2026,9 @@ function pmPoints() { // placed dots in inches; i = shot index
 }
 function pmFar(pts) { const f = Measure.farthest(pts); return f ? { d: f.d, a: pts[f.i].i, b: pts[f.j].i } : null; }
 const pmAllOn = () => PM.M.dots.every((d) => !d || d.on);
-function pmMismatch(f) { // rifle: manual ES is center to center, like the photo ES
+function pmMismatch(f) { // rifle: manual ES is center to center, like the photo ES. Same limits and same Include rule as a saved group (esCheck)
   const man = PM.pistol ? null : num($('#pm-man', PM.el).value);
-  return man !== null && f && pmAllOn() && Math.abs(man - f.d) > photoTol() + 1e-9;
+  return man !== null && f && pmAllOn() && formIncluded(PM.form) ? Measure.esGap(f.d, man, photoTol(), photoRed()) : null;
 }
 const pmCrossings = () => { const o = []; for (let j = 0; j <= PM.H; j++) for (let i = 0; i <= PM.W; i++) if ((i % PM.W) || (j % PM.H)) o.push(i + ',' + j); return o; };
 const pmPin = (k) => ({ get: () => { const [i, j] = k.split(',').map(Number); return PM.M.pins[k] || pmModel().px([i, -j]); }, set: (v) => { PM.M.pins[k] = v; } });
@@ -2083,16 +2098,16 @@ function pmScene(g, v, lens) { // lens = drawing inside the magnifier: no handle
     g.beginPath(); g.arc(x, y, r * 0.6, 0, 7); g.moveTo(x - r, y); g.lineTo(x + r, y); g.moveTo(x, y - r); g.lineTo(x, y + r); two(2, '#ffe04a');
   }
   if (pmDotStep() && m) {
-    const f = pmFar(pmPoints()), bad = pmMismatch(f), sq = pmSq();
-    if (f) { path([M.dots[f.a].p, M.dots[f.b].p]); two(2.5, bad ? '#ff8a1f' : '#fff'); }
+    const f = pmFar(pmPoints()), bad = pmMismatch(f), hue = bad && bad.red ? '#ff4b3e' : '#ff8a1f', sq = pmSq();
+    if (f) { path([M.dots[f.a].p, M.dots[f.b].p]); two(2.5, bad ? hue : '#fff'); }
     M.dots.forEach((d, i) => {
       if (!d) return;
       const c = m.grid(d.p), rx = PM.dia / 2 / sq.w, ry = PM.dia / 2 / sq.h;
       path(Array.from({ length: 36 }, (_, k) => m.px([c[0] + rx * Math.cos(k / 18 * Math.PI), c[1] + ry * Math.sin(k / 18 * Math.PI)])), true);
       const end = bad && f && (i === f.a || i === f.b);
-      g.fillStyle = end ? 'rgba(255,138,31,.4)' : d.on ? 'rgba(60,220,90,.22)' : 'rgba(255,255,255,.55)';
+      g.fillStyle = end ? hue + '66' : d.on ? 'rgba(60,220,90,.22)' : 'rgba(255,255,255,.55)';
       if (!lens) g.fill();
-      g.setLineDash(d.on ? [] : [4, 3]); two(i === PM.sel ? 3.5 : 2, end ? '#ff8a1f' : d.on ? '#5dff7c' : '#fff'); g.setLineDash([]);
+      g.setLineDash(d.on ? [] : [4, 3]); two(i === PM.sel ? 3.5 : 2, end ? hue : d.on ? '#5dff7c' : '#fff'); g.setLineDash([]);
       if (lens) return;
       const [x, y] = P(d.p);
       g.font = '700 14px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineWidth = 3.5; g.strokeStyle = '#000';
@@ -2161,9 +2176,10 @@ function pmPanel() {
     const chk = id('pm-chk'), out = pts.filter((p) => p.outside).map((p) => p.i + 1), lines = [];
     let cls = 'muted';
     const man = PM.pistol ? null : num(id('pm-man').value);
-    if (pmMismatch(f)) { cls = 'warn'; lines.push(`Your ${man.toFixed(3)}" and the photo differ by ${Math.abs(man - f.d).toFixed(3)}". Check dots ${f.a + 1} and ${f.b + 1}. You can still use these.`); }
-    else if (man !== null && f && pmAllOn()) lines.push(`Matches your ${man.toFixed(3)}" within ${photoTol()}".`);
-    if (out.length) { cls = 'warn'; lines.push(`Dot ${out.join(', ')} is outside the marked rectangle, so it is less accurate.`); }
+    const gap = pmMismatch(f);
+    if (gap) { cls = gap.red ? 'warn red' : 'warn'; lines.push(`${gap.red ? 'ES is way off. ' : ''}Your ${man.toFixed(3)}" and the photo differ by ${gap.d.toFixed(3)}". Check dots ${f.a + 1} and ${f.b + 1}. You can still use these.`); }
+    else if (man !== null && f && pmAllOn() && formIncluded(PM.form)) lines.push(`Matches your ${man.toFixed(3)}" within ${photoTol()}".`);
+    if (out.length) { if (!gap) cls = 'warn'; lines.push(`Dot ${out.join(', ')} is outside the marked rectangle, so it is less accurate.`); }
     if (PM.pistol && f) lines.push(`${f.d.toFixed(3)}" center to center, plus the ${PM.dia}" bullet.`);
     chk.className = cls; chk.textContent = lines.join(' ');
     const rm = id('pm-rm');
@@ -2411,8 +2427,9 @@ function viewSettings() {
     <div class="f"><label class="lbl" for="pref-dist">Main-screen best load distance (yards)</label><input class="in m" id="pref-dist" inputmode="numeric" value="${bestDist()}"></div>
     <div class="muted">The firearm page shows the best rifle load at this distance. Every distance is on the Best Loads page.</div>
     <h2>PHOTO MEASURING</h2>
-    <div class="f"><label class="lbl" for="pm-tol">Warn when photo ES and manual ES differ by more than (in)</label><input class="in m" id="pm-tol" inputmode="decimal" value="${photoTol()}"></div>
-    <div class="muted">Rifle groups only. It warns, it never blocks saving. Photos are never stored, in the app or in the backup.</div>
+    <div class="grid2" style="align-items:end"><div class="f"><label class="lbl" for="pm-tol">Yellow warning: ES off by more than (in)</label><input class="in m" id="pm-tol" inputmode="decimal" value="${photoTol()}"></div>
+    <div class="f"><label class="lbl" for="pm-red">Red flag: ES off by more than (in)</label><input class="in m" id="pm-red" inputmode="decimal" value="${photoRed()}"></div></div>
+    <div class="muted">Compares the calculated ES with your manual ES on rifle groups, whether the X/Y came from a photo or were typed in. The warning stays on the saved group until the two agree. Groups with Include set to N are not checked. It never blocks saving or changes averages. Photos are never stored, in the app or in the backup.</div>
     <h2>BACKUP</h2>
     <div class="muted">Data lives only on this device. Export a JSON file to back up or move it to another device.</div>
     <div class="grid2"><button class="btn dark" data-act="export">Export data</button><button class="btn dark" data-act="share">Share backup</button></div>
@@ -2678,7 +2695,10 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'ib-allcase') { IB.all = e.target.checked; viewAllKeepScroll(); }
   if (e.target.id === 'ib-deduct') { IB.deduct = e.target.checked; const s = $('#ib-sum'); if (s) s.innerHTML = ibSummaryHtml(ibLines(), 'Summary'); }
   if (e.target.id === 'inv-low') { const n = num(e.target.value); put('prefs', { id: 'inv', low: n !== null && n >= 0 ? Math.round(n) : 200 }).then(() => { e.target.value = lowLimit(); }); }
-  if (e.target.id === 'pm-tol') { const n = num(e.target.value); put('prefs', { id: 'photo', tol: n !== null && n >= 0 ? n : 0.05 }).then(() => { e.target.value = photoTol(); }); }
+  if (e.target.id === 'pm-tol' || e.target.id === 'pm-red') {
+    const lim = (id, d) => { const n = num($(id).value); return n !== null && n >= 0 ? n : d; };
+    put('prefs', { id: 'photo', tol: lim('#pm-tol', ES_WARN), red: lim('#pm-red', ES_RED) }).then(() => { $('#pm-tol').value = photoTol(); $('#pm-red').value = photoRed(); });
+  }
   if (e.target.id === 'pref-dist') {
     const n = num(e.target.value);
     S.cfg.bestDist = n !== null && n > 0 ? Math.round(n) : 100;
