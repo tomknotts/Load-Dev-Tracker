@@ -1,0 +1,10 @@
+# Never commit target photos or backup files: this repository is public.
+*.jpg
+*.jpeg
+*.JPG
+*.JPEG
+*.heic
+*.HEIC
+*.webp
+load-dev-backup-*
+*.json.txt

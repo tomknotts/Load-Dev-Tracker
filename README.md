@@ -11,10 +11,13 @@ After the first load the whole app is cached and runs with no connectivity.
 Note: data is stored per-origin. Always open the app from the same URL, or export/import when moving.
 
 ## Updating
-Change any file, then bump `CACHE` in `sw.js` (e.g. `loaddev-v2`) so installed copies pick up the update.
+Change any file, then bump `CACHE` in `sw.js` and `APP_VERSION` in `app.js` so installed copies pick up the update.
+A new file also has to be added to the `SHELL` list in `sw.js`, or it will not work offline.
 
 ## Files
 - `index.html`, `style.css`, `app.js` - the app
+- `measure.js` - the math behind "Measure from photo" (tilt, curl, square size, extreme spread); no screen code
+- `tests/` - unit tests for `measure.js`: run `node --test`
 - `sw.js` - service worker (cache-first app shell)
 - `manifest.webmanifest`, `icons/` - install metadata
 

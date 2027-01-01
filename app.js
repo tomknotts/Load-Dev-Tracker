@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = 'v25'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
+const APP_VERSION = 'v26'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -192,10 +192,8 @@ function gstats(g) {
   }
   if (n >= 2) {
     r.mr = pts.reduce((a, p) => a + Math.hypot(p.x - r.cx, p.y - r.cy), 0) / n;
-    let m = 0;
-    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) m = Math.max(m, Math.hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y));
-    r.es = m;
-    if (r.dia !== null) r.esOO = m + r.dia;
+    r.es = Measure.farthest(pts).d; // same function the photo measuring uses, so the two can't disagree
+    if (r.dia !== null) r.esOO = r.es + r.dia;
   }
   const v = g.shots.map((s) => s.v).filter(fin);
   r.vn = v.length;
@@ -414,7 +412,7 @@ const multiField = (f, vals) => `<div class="f" id="d-${f.k}"><span class="lbl">
 function formDialog(title, fields, vals, onSave, onDelete, live) {
   const d = document.createElement('dialog');
   d.innerHTML = `<form method="dialog"><h1 style="font-size:22px">${esc(title)}</h1>
-    ${fields.map((f) => f.type === 'multi' ? multiField(f, vals) : `<div class="f"><label class="lbl" for="d-${f.k}">${esc(f.label)}</label>${
+    ${fields.map((f) => f.type === 'multi' ? multiField(f, vals) : f.type === 'target' ? targetField(f) : `<div class="f"><label class="lbl" for="d-${f.k}">${esc(f.label)}</label>${
       f.type === 'select'
         ? `<select class="in" id="d-${f.k}"${f.disabled ? ' disabled' : ''}>${f.opts.map((o) => `<option value="${esc(o[0])}"${o[0] === vals[f.k] ? ' selected' : ''}>${esc(o[1])}</option>`).join('')}</select>`
         : `<input class="in ${f.type === 'num' ? 'm' : ''}" id="d-${f.k}" type="text" ${f.type === 'num' ? 'inputmode="decimal"' : ''} ${f.list ? `list="dl-${f.k}"` : ''} value="${esc(vals[f.k] ?? '')}" autocomplete="off">${f.list ? `<datalist id="dl-${f.k}">${f.list.map((o) => `<option value="${esc(o)}">`).join('')}</datalist>` : ''}`}</div>`).join('')}
@@ -436,6 +434,7 @@ function formDialog(title, fields, vals, onSave, onDelete, live) {
     const out = {};
     for (const f of fields) {
       if (f.type === 'multi') { out[f.k] = $$(`input[name="m-${f.k}"]:checked`, d).map((i) => i.value); continue; }
+      if (f.type === 'target') { out[f.k] = targetRead(d); continue; }
       const raw = $('#d-' + f.k, d).value.trim();
       out[f.k] = f.type === 'num' ? num(raw) : raw;
       if (f.req && (out[f.k] === null || out[f.k] === '')) { toast(`${f.label} is required`); return; }
@@ -444,7 +443,41 @@ function formDialog(title, fields, vals, onSave, onDelete, live) {
     close();
     render();
   };
+  if (fields.some((f) => f.type === 'target')) targetWire(d, fields.find((f) => f.type === 'target'));
   d.showModal();
+}
+
+/* ---------- target size check (asked on each session) ----------
+   The printed squares may be a little off 1". The size of one square is kept on the session (`sq: { w, h }` in inches; none = 1.00")
+   and is used only when measuring from a photo. Groups store X/Y in inches, so changing it never alters a group already measured. */
+const TARGET_CORNERS = ['Top left', 'Top right', 'Bottom left', 'Bottom right'];
+const sqOf = (se) => (se && se.sq && se.sq.w > 0 && se.sq.h > 0 ? se.sq : { w: 1, h: 1 });
+const sqText = (sq) => `${sq.w.toFixed(3)}" across, ${sq.h.toFixed(3)}" down`;
+const lastSquare = () => (S.sessions.slice().sort((a, b) => b.ts - a.ts)[0] || {}).sq; // the most recently started session, on any firearm
+function targetField(f) {
+  return `<div class="f"><span class="lbl">Have you changed targets?</span>
+    <div class="seg"><label><input type="radio" name="tchg" value="0" checked><span>No</span></label><label><input type="radio" name="tchg" value="1"><span>Yes</span></label></div>
+    <div id="d-tbox" class="stack" hidden><div class="muted">In each corner of the target, start 1 grid line in from the edge. Measure 6 squares across and 6 squares down, in inches. Leave a box blank to skip it.</div>
+      <div class="tgrid"><span></span><span class="lbl">Across</span><span class="lbl">Down</span>
+      ${TARGET_CORNERS.map((c, i) => `<b>${c}</b>${['across', 'down'].map((dir, k) => `<input class="in m" data-t="${i * 2 + k}" inputmode="decimal" placeholder="6.00" autocomplete="off" aria-label="${c}, 6 squares ${dir}, inches">`).join('')}`).join('')}</div></div>
+    <div class="muted" id="d-tsum" aria-live="polite"></div></div>`;
+}
+const targetRead = (d) => ({ changed: !!$('input[name=tchg][value="1"]:checked', d), m: $$('[data-t]', d).map((i) => i.value) });
+function targetWire(d, f) {
+  const upd = () => {
+    const t = targetRead(d), sum = $('#d-tsum', d);
+    $('#d-tbox', d).hidden = !t.changed;
+    if (!t.changed) { sum.className = 'muted'; sum.textContent = f.current ? `${f.keepLabel}: one square is ${sqText(f.current)}.` : `${f.keepLabel}: 1.00" squares.`; return; }
+    const r = Measure.squareSize(t.m), off = Math.max(r.w.spread, r.h.spread), uneven = off > 0.06 + 1e-9;
+    let msg = r.w.n || r.h.n ? `One square: ${sqText({ w: r.w.size, h: r.h.size })}.` : 'Using exactly 1.00" squares.';
+    if (r.ignored) msg += ' A number that is not between 5.5 and 6.5 is ignored.';
+    if (uneven) msg += ` Your corners differ by up to ${off.toFixed(2)}", so recheck them.`;
+    sum.textContent = msg;
+    sum.className = r.ignored || uneven ? 'warn' : 'muted';
+  };
+  $('form', d).addEventListener('input', upd);
+  $('form', d).addEventListener('change', upd);
+  upd();
 }
 
 /* ---------- views ---------- */
@@ -633,7 +666,7 @@ function viewAll(rid) {
 }
 
 const newest = (a, b) => b.date.localeCompare(a.date) || b.ts - a.ts;
-const sessMeta = (se) => `${fin(se.fouling) ? se.fouling : 0} fouling${fin(se.temp) ? ' · ' + se.temp + ' F' : ''}${se.wind ? ' · ' + esc(se.wind) : ''}`;
+const sessMeta = (se) => `${fin(se.fouling) ? se.fouling : 0} fouling${fin(se.temp) ? ' · ' + se.temp + ' F' : ''}${se.wind ? ' · ' + esc(se.wind) : ''}${se.sq ? ' · squares ' + sqOf(se).w.toFixed(3) + ' × ' + sqOf(se).h.toFixed(3) + '"' : ''}`;
 
 function viewSessions(rid) {
   const r = byId('rifles', rid);
@@ -1465,7 +1498,8 @@ function viewGroupPistol(g) {
     <div class="card"><div class="lbl">Shots</div><table><thead><tr><th>#</th><th>Velocity (fps)</th></tr></thead><tbody>
       ${g.shots.map((p, i) => `<tr><td>${i + 1}</td><td>${fin(p.v) ? p.v : '—'}</td></tr>`).join('')}</tbody></table></div>
     ${g.notes ? `<div class="card"><div class="lbl">Notes</div>${esc(g.notes)}</div>` : ''}
-    ${isArch(g.rifleId) ? '' : `<a class="btn dark" href="#/add/${g.sessionId}?from=${g.id}">+ Add another group (same session &amp; load)</a>
+    ${isArch(g.rifleId) ? '' : `<a class="btn" href="#/edit/${g.id}?photo=1">Measure from photo</a>
+    <a class="btn dark" href="#/add/${g.sessionId}?from=${g.id}">+ Add another group (same session &amp; load)</a>
     <button class="btn danger" data-act="del-group" data-id="${g.id}">Delete group</button>`}`);
 }
 
@@ -1510,7 +1544,8 @@ function viewGroup(gid) {
     <div class="card"><div class="lbl">Shots</div><table><thead><tr><th>#</th><th>Vel</th><th>X</th><th>Y</th><th>Rad</th></tr></thead><tbody>
       ${g.shots.map((p, i) => `<tr><td>${i + 1}</td><td>${fin(p.v) ? p.v : '—'}</td><td>${sfmt(p.x)}</td><td>${sfmt(p.y)}</td><td>${fin(p.x) && fin(p.y) && s.cx !== null ? fmt(Math.hypot(p.x - s.cx, p.y - s.cy)) : '—'}</td></tr>`).join('')}</tbody></table></div>
     ${g.notes ? `<div class="card"><div class="lbl">Notes</div>${esc(g.notes)}</div>` : ''}
-    ${isArch(g.rifleId) ? '' : `<a class="btn dark" href="#/add/${g.sessionId}?from=${g.id}">+ Add another group (same session &amp; load)</a>
+    ${isArch(g.rifleId) ? '' : `<a class="btn" href="#/edit/${g.id}?photo=1">Measure from photo</a>
+    <a class="btn dark" href="#/add/${g.sessionId}?from=${g.id}">+ Add another group (same session &amp; load)</a>
     <button class="btn danger" data-act="del-group" data-id="${g.id}">Delete group</button>`}`);
 }
 
@@ -1637,6 +1672,7 @@ function viewGroupFormPistol(rid, gid, fromId, sid) {
     <div class="f"><label class="lbl" for="f-case">Case · optional</label><select class="in" id="f-case">${opts(casesFor(rid, caseSel), caseSel, (x) => x.name, '— none —')}</select>${casesFor(rid, caseSel).length < act(S.cases, caseSel).length ? '<div class="muted"><label style="text-decoration:underline"><input type="checkbox" id="f-allcase"> show all cases</label></div>' : ''}</div>
     ${fld('f-dist', 'Distance (yards)', fin(src.distance) ? src.distance : 25)}
     ${sec('GROUP')}
+    ${photoBox()}
     ${fld('f-size', 'Group size (manual, outside-to-outside)', g0 && fin(g0.groupSize) ? g0.groupSize : '')}
     <div class="muted">One number in inches, measured at the distance above. Optional.</div>
     ${sec('FLAGS')}
@@ -1748,10 +1784,11 @@ function viewGroupForm(rid, gid, fromId, sid) {
     ${issueFields(g0)}
     ${sec('SHOTS · X / Y INCHES FROM POINT OF AIM')}
     <div class="muted">Velocity optional per shot. Blank rows are ignored. Tap ± to flip sign. +Y is up, +X is right.</div>
+    ${photoBox()}
     <table class="shots"><thead><tr><th></th><th>Vel fps</th><th>X in</th><th>Y in</th></tr></thead><tbody id="shots">
     ${Array.from({ length: nShots }, (_, i) => shotRow(i, g0 ? g0.shots[i] : {})).join('')}</tbody></table>
     <div class="grid2"><button type="button" class="btn sm" data-act="add-shot">+ Add shot</button><button type="button" class="btn sm" data-act="rm-shot">− Remove last</button></div>
-    ${fld('f-esm', 'Extreme spread, manual caliper (in) · optional', g0 ? g0.esManual : '')}
+    ${fld('f-esm', 'Extreme spread, manual caliper, center to center (in) · optional', g0 ? g0.esManual : '')}
     <div class="card" id="preview"></div>
     <button class="btn pri" type="submit" ${missing ? 'disabled' : ''}>Save group</button></form>`);
   const form = $('#gform');
@@ -1823,16 +1860,521 @@ async function deleteGroup(id) {
   navTo('#/rifle/' + g.rifleId, true); // the deleted group's page must not stay in history
 }
 
+/* ---------- Measure from photo ----------
+   A full-screen view over the group form: mark the grid, mark the point of aim (rifle only), drag one dot per shot onto its hole.
+   The math is in measure.js. The photo lives only in memory, and only while the form is open. Nothing is stored here:
+   "Use these" fills in the form, and the form's own Save group button does the saving. */
+const photoTol = () => { const p = S.prefs.find((x) => x.id === 'photo'); return p && fin(p.tol) && p.tol >= 0 ? p.tol : 0.05; };
+const PM_MAX = 3000; // longest photo side kept, in pixels
+let PM = null;     // the open photo view
+let pmLast = null; // the last measurement used on the form now showing, so its photo can be adjusted again
+let pmPops = 0;    // history steps back we asked for ourselves
+
+const photoBox = () => `<div class="stack" id="pm-box">
+  <button type="button" class="btn" data-act="pm-open">Measure from photo</button>
+  <div class="grid2" id="pm-src" hidden><button type="button" class="btn sm pri" data-act="pm-take">Take photo</button><button type="button" class="btn sm pri" data-act="pm-choose">Choose photo</button></div>
+  <button type="button" class="btn sm" id="pm-again" data-act="pm-again" hidden>Adjust the last photo</button>
+  <input type="file" id="pm-cam" accept="image/*" capture="environment" hidden><input type="file" id="pm-pick" accept="image/*" hidden></div>`;
+const pmBullet = () => byId('bullets', $('#f-bullet') && $('#f-bullet').value);
+
+function photoStart() { // the dots are drawn at the bullet's real size, so that has to be known first
+  const b = pmBullet();
+  if (!b) return toast('Pick a bullet first');
+  if (b.diameter > 0) { $('#pm-src').hidden = !$('#pm-src').hidden; return; }
+  // not formDialog: that redraws the page, which would clear the half-filled group form
+  const d = document.createElement('dialog');
+  d.innerHTML = `<form method="dialog"><h1 style="font-size:22px">Bullet diameter</h1><div class="muted">${esc(b.name)} has no diameter saved. The dots on the photo are drawn at that size.</div>
+    <div class="f"><label class="lbl" for="pm-dia">Diameter (in)</label><input class="in m" id="pm-dia" inputmode="decimal" autocomplete="off"></div>
+    <div class="grid2"><button class="btn pri" value="ok">Save</button><button class="btn" type="button" id="pm-x">Cancel</button></div></form>`;
+  document.body.appendChild(d);
+  const close = () => { d.close(); d.remove(); };
+  $('#pm-x', d).onclick = close;
+  d.addEventListener('cancel', () => setTimeout(() => d.remove(), 0));
+  $('form', d).onsubmit = async (e) => {
+    e.preventDefault();
+    const v = num($('#pm-dia', d).value);
+    if (!(v > 0 && v < 1)) return toast('Enter the diameter in inches, e.g. 0.308');
+    await put('bullets', { ...b, diameter: v });
+    close();
+    if ($('#pm-src')) $('#pm-src').hidden = false;
+  };
+  d.showModal();
+}
+function photoShortcut() { // arrived from a saved group's "Measure from photo"
+  const b = pmBullet(), src = $('#pm-src'); if (!src) return;
+  if (b && b.diameter > 0) src.hidden = false;
+  $('#pm-box').scrollIntoView({ block: 'center' });
+}
+
+async function photoFile(file) {
+  const form = $('#gform'); if (!form) return;
+  let base;
+  try {
+    const bm = await createImageBitmap(file, { imageOrientation: 'from-image' }); // respects the rotation stored in the photo
+    const k = Math.min(1, PM_MAX / Math.max(bm.width, bm.height));
+    base = document.createElement('canvas');
+    base.width = Math.round(bm.width * k); base.height = Math.round(bm.height * k);
+    base.getContext('2d').drawImage(bm, 0, 0, base.width, base.height);
+    bm.close();
+  } catch (e) { toast('That photo could not be opened. Try a JPEG photo.'); return; }
+  if (form !== $('#gform')) return; // left the form while the photo was loading
+  photoOpen({ form, base, rot: 0, W: 4, H: 4, M: { c: [], aim: null, dots: [], pins: {} }, undo: [] });
+}
+function photoAgain() { if (pmLast && pmLast.form === $('#gform')) photoOpen(pmLast); }
+
+function pmRotated(base, rot) { // rot = quarter turns clockwise
+  if (!rot) return base;
+  const c = document.createElement('canvas');
+  c.width = rot % 2 ? base.height : base.width; c.height = rot % 2 ? base.width : base.height;
+  const g = c.getContext('2d');
+  g.translate(c.width / 2, c.height / 2); g.rotate(rot * Math.PI / 2); g.drawImage(base, -base.width / 2, -base.height / 2);
+  return c;
+}
+
+function photoOpen(from) {
+  photoDrop();
+  const b = pmBullet();
+  if (!b || !(b.diameter > 0)) return toast('Pick a bullet with a diameter first');
+  const pistol = !!from.form.dataset.pistol;
+  const el = document.createElement('div');
+  el.className = 'pm'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', 'Measure from photo');
+  const nud = [['-1,0', 'left', '←'], ['0,-1', 'up', '↑'], ['0,1', 'down', '↓'], ['1,0', 'right', '→']];
+  el.innerHTML = `<div class="bar"><button type="button" data-pm="cancel">Cancel</button><div class="t" id="pm-title"></div><button type="button" class="r" data-pm="undo">Undo</button></div>
+    <canvas id="pm-cv" aria-label="Target photo. Press and slide to place points, drag to move them, pinch to zoom."></canvas>
+    <div class="pm-panel">
+      <div id="pm-msg"></div>
+      <div id="pm-size" class="row sb">
+        <span class="pm-num"><span class="lbl">Wide</span><button type="button" data-pm="w-" aria-label="Fewer squares wide">−</button><output id="pm-w"></output><button type="button" data-pm="w+" aria-label="More squares wide">+</button></span>
+        <span class="pm-num"><span class="lbl">High</span><button type="button" data-pm="h-" aria-label="Fewer squares high">−</button><output id="pm-h"></output><button type="button" data-pm="h+" aria-label="More squares high">+</button></span></div>
+      <div class="grid2" id="pm-tools"><button type="button" class="btn sm" data-pm="rotate">Rotate photo</button><button type="button" class="btn sm" data-pm="bend" id="pm-bend"></button></div>
+      <div id="pm-nudge" class="row sb"><span class="lbl">Nudge</span><span class="pm-num">${nud.map(([v, n, a]) => `<button type="button" data-n="${v}" aria-label="Nudge ${n}">${a}</button>`).join('')}</span></div>
+      <div id="pm-res">
+        <div class="pm-res"><div><div class="lbl">${pistol ? 'Group size' : 'Photo ES'}</div><span class="mono v" id="pm-es"></span></div><div><div class="lbl">MOA</div><span class="mono v" id="pm-moa"></span></div>
+          ${pistol ? '' : '<div><label class="lbl" for="pm-man">Manual ES</label><input class="in m" id="pm-man" inputmode="decimal" placeholder="optional" autocomplete="off"></div>'}</div>
+        <div id="pm-chk" aria-live="polite"></div>
+        <div class="grid2"><button type="button" class="btn sm" data-pm="add">+ Add dot</button><button type="button" class="btn sm" data-pm="rm" id="pm-rm"></button></div></div>
+      <div class="muted" id="pm-sq"></div>
+      <div class="pm-nav"><button type="button" class="btn sm" data-pm="back" id="pm-back">Back</button><button type="button" class="btn sm pri" data-pm="next" id="pm-next"></button></div>
+    </div>`;
+  document.body.appendChild(el);
+
+  const rows = $$('#shots tr', from.form).length;
+  const copy = JSON.parse(JSON.stringify(from.M));
+  PM = { el, cv: $('#pm-cv', el), form: from.form, pistol, base: from.base, rot: from.rot, img: pmRotated(from.base, from.rot),
+    W: from.W, H: from.H, M: copy, undo: from.undo.slice(), opened: from.undo.length, rows,
+    dia: b.diameter, step: 1, bend: false, sel: -1, selC: -1, selP: null,
+    view: { s: 1, x: 0, y: 0 }, ptr: new Map(), drag: null, pinch: null, pan: null, mk: '', mv: null, off: false };
+  // one dot per shot in the form
+  if (PM.M.dots.length) for (let i = PM.M.dots.length; i < rows; i++) PM.M.dots[i] = { p: [0, 0], on: false };
+  if ($('#pm-man', el)) $('#pm-man', el).value = ($('#f-esm', from.form) || {}).value || '';
+  document.body.style.overflow = 'hidden';
+  history.pushState({ i: navIdx, photo: true }, ''); // so Android's Back button reaches us first
+  pmWire();
+  pmGo(1);
+}
+function photoDrop() { // take the view down (no questions)
+  if (!PM) return;
+  PM.off = true; PM.ro.disconnect(); PM.el.remove(); document.body.style.overflow = ''; PM = null;
+}
+function photoClose() { photoDrop(); pmPops++; history.back(); pmAgainShow(); } // also removes the history entry added on open
+function pmAgainShow() { const b = $('#pm-again'), s = $('#pm-src'); if (s) s.hidden = true; if (b) b.hidden = !(pmLast && pmLast.form === $('#gform')); }
+const pmDirty = () => PM.undo.length !== PM.opened;
+const pmMayDiscard = () => !pmDirty() || confirm('Discard this measurement?');
+window.addEventListener('popstate', () => {
+  if (pmPops > 0) { pmPops--; return; }
+  if (!PM) return;
+  if (location.hash !== (navHashes[navIdx] || '#/') && location.hash) return; // a real page change: hashchange handles it
+  if (pmMayDiscard()) { photoDrop(); pmAgainShow(); } else history.pushState({ i: navIdx, photo: true }, '');
+});
+
+/* -- state helpers -- */
+function pmModel() {
+  const k = JSON.stringify([PM.M.c, PM.W, PM.H, PM.M.pins]);
+  if (k !== PM.mk) { PM.mk = k; PM.mv = Measure.model(PM.M.c, PM.W, PM.H, PM.M.pins); }
+  return PM.mv;
+}
+const pmState = () => JSON.stringify({ M: PM.M, W: PM.W, H: PM.H, rot: PM.rot });
+function pmSnap() { PM.undo.push(pmState()); if (PM.undo.length > 100) { PM.undo.shift(); PM.opened--; } }
+function pmRestore() {
+  const o = JSON.parse(PM.undo.pop());
+  PM.M = o.M; PM.W = o.W; PM.H = o.H;
+  const turned = o.rot !== PM.rot;
+  if (turned) { PM.rot = o.rot; PM.img = pmRotated(PM.base, PM.rot); }
+  return turned;
+}
+const pmSq = () => sqOf(byId('sessions', $('#f-session', PM.form).value));
+const pmDotStep = () => PM.step === (PM.pistol ? 2 : 3);
+function pmPoints() { // placed dots in inches; i = shot index
+  const m = pmModel(); if (!m) return [];
+  const sq = pmSq();
+  return PM.M.dots.map((d, i) => (d && d.on ? { i, ...Measure.inches(m, d.p, PM.pistol ? null : PM.M.aim, sq, PM.W, PM.H) } : null)).filter(Boolean);
+}
+function pmFar(pts) { const f = Measure.farthest(pts); return f ? { d: f.d, a: pts[f.i].i, b: pts[f.j].i } : null; }
+const pmAllOn = () => PM.M.dots.every((d) => !d || d.on);
+function pmMismatch(f) { // rifle: manual ES is center to center, like the photo ES
+  const man = PM.pistol ? null : num($('#pm-man', PM.el).value);
+  return man !== null && f && pmAllOn() && Math.abs(man - f.d) > photoTol() + 1e-9;
+}
+const pmCrossings = () => { const o = []; for (let j = 0; j <= PM.H; j++) for (let i = 0; i <= PM.W; i++) if ((i % PM.W) || (j % PM.H)) o.push(i + ',' + j); return o; };
+const pmPin = (k) => ({ get: () => { const [i, j] = k.split(',').map(Number); return PM.M.pins[k] || pmModel().px([i, -j]); }, set: (v) => { PM.M.pins[k] = v; } });
+const pmCorner = (i) => ({ get: () => PM.M.c[i], set: (v) => { PM.M.c[i] = v; } });
+const pmAim = () => ({ get: () => PM.M.aim, set: (v) => { PM.M.aim = v; } });
+function pmNudgeTarget() {
+  if (PM.step === 1) {
+    if (PM.bend) return PM.selP && pmModel() ? pmPin(PM.selP) : null;
+    return PM.M.c[PM.selC] ? pmCorner(PM.selC) : null;
+  }
+  return !pmDotStep() && PM.M.aim ? pmAim() : null;
+}
+const pmParkAt = (u) => pmModel().px([u, -PM.H + Math.min(0.3, PM.H * 0.12)]);
+function pmPark() { // dots not yet dragged wait in a row along the bottom of the rectangle
+  const M = PM.M;
+  if (!M.dots.length) M.dots = Array.from({ length: Math.max(1, PM.rows) }, () => ({ p: [0, 0], on: false }));
+  const n = M.dots.length;
+  M.dots.forEach((d, i) => { if (d && !d.on) d.p = pmParkAt(PM.W * (i + 1) / (n + 1)); });
+}
+function pmGo(s) {
+  PM.bend = false; PM.selP = null; PM.sel = PM.selC = -1; PM.step = s;
+  if (pmDotStep()) pmPark();
+  pmPanel(); pmFitStep(); pmDraw();
+}
+
+/* -- drawing -- */
+function pmFit(b) { // b = [x0, y0, x1, y1] in photo pixels
+  const w = PM.cv.clientWidth, h = PM.cv.clientHeight, s = Math.min(w / (b[2] - b[0]), h / (b[3] - b[1]));
+  PM.view = { s, x: w / 2 - s * (b[0] + b[2]) / 2, y: h / 2 - s * (b[1] + b[3]) / 2 };
+}
+function pmFitStep() {
+  if (PM.step > 1 && pmModel()) {
+    const xs = PM.M.c.map((p) => p[0]), ys = PM.M.c.map((p) => p[1]), m = (Math.max(...xs) - Math.min(...xs)) * 0.06;
+    pmFit([Math.min(...xs) - m, Math.min(...ys) - m, Math.max(...xs) + m, Math.max(...ys) + m]);
+  } else pmFit([0, 0, PM.img.width, PM.img.height]);
+}
+function pmScene(g, v, lens) { // lens = drawing inside the magnifier: no handles or numbers to hide the photo
+  const M = PM.M, P = (p) => [p[0] * v.s + v.x, p[1] * v.s + v.y];
+  g.drawImage(PM.img, v.x, v.y, PM.img.width * v.s, PM.img.height * v.s);
+  const path = (ps, close) => { g.beginPath(); ps.forEach((p, i) => (i ? g.lineTo(...P(p)) : g.moveTo(...P(p)))); if (close) g.closePath(); };
+  const two = (w, col) => { g.lineWidth = w + 2.5; g.strokeStyle = 'rgba(0,0,0,.55)'; g.stroke(); g.lineWidth = w; g.strokeStyle = col; g.stroke(); };
+  const m = pmModel(), W = PM.W, H = PM.H;
+  if (m) {
+    g.globalAlpha = PM.step === 1 ? 1 : 0.55;
+    const line = (f, n) => path(Array.from({ length: n * 6 + 1 }, (_, k) => m.px(f(k / 6))));
+    for (let i = 0; i <= W; i++) { line((t) => [i, -t], H); g.lineWidth = i % W ? 1.5 : 3; g.strokeStyle = '#19d3ff'; g.stroke(); }
+    for (let i = 0; i <= H; i++) { line((t) => [t, -i], W); g.lineWidth = i % H ? 1.5 : 3; g.strokeStyle = '#19d3ff'; g.stroke(); }
+    if (PM.bend && PM.step === 1 && !lens) {
+      pmCrossings().forEach((k) => {
+        const [x, y] = P(pmPin(k).get());
+        g.beginPath(); g.arc(x, y, k === PM.selP ? 10 : 7, 0, 7);
+        if (M.pins[k]) { g.fillStyle = '#ffe04a'; g.fill(); }
+        two(2, k === PM.selP ? '#fff' : '#19d3ff');
+      });
+    }
+    g.globalAlpha = 1;
+  }
+  if (PM.step === 1 && !lens && !PM.bend) {
+    M.c.forEach((c, i) => {
+      const [x, y] = P(c);
+      g.beginPath(); g.arc(x, y, 13, 0, 7); two(i === PM.selC ? 3.5 : 2.5, i === PM.selC ? '#fff' : '#19d3ff');
+      g.beginPath(); g.moveTo(x - 5, y); g.lineTo(x + 5, y); g.moveTo(x, y - 5); g.lineTo(x, y + 5); two(1.5, '#fff');
+    });
+  }
+  if (M.aim && PM.step > 1 && !PM.pistol && !(lens && PM.step === 2)) {
+    const [x, y] = P(M.aim), r = PM.step === 2 ? 16 : 10;
+    g.beginPath(); g.arc(x, y, r * 0.6, 0, 7); g.moveTo(x - r, y); g.lineTo(x + r, y); g.moveTo(x, y - r); g.lineTo(x, y + r); two(2, '#ffe04a');
+  }
+  if (pmDotStep() && m) {
+    const f = pmFar(pmPoints()), bad = pmMismatch(f), sq = pmSq();
+    if (f) { path([M.dots[f.a].p, M.dots[f.b].p]); two(2.5, bad ? '#ff8a1f' : '#fff'); }
+    M.dots.forEach((d, i) => {
+      if (!d) return;
+      const c = m.grid(d.p), rx = PM.dia / 2 / sq.w, ry = PM.dia / 2 / sq.h;
+      path(Array.from({ length: 36 }, (_, k) => m.px([c[0] + rx * Math.cos(k / 18 * Math.PI), c[1] + ry * Math.sin(k / 18 * Math.PI)])), true);
+      const end = bad && f && (i === f.a || i === f.b);
+      g.fillStyle = end ? 'rgba(255,138,31,.4)' : d.on ? 'rgba(60,220,90,.22)' : 'rgba(255,255,255,.55)';
+      if (!lens) g.fill();
+      g.setLineDash(d.on ? [] : [4, 3]); two(i === PM.sel ? 3.5 : 2, end ? '#ff8a1f' : d.on ? '#5dff7c' : '#fff'); g.setLineDash([]);
+      if (lens) return;
+      const [x, y] = P(d.p);
+      g.font = '700 14px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineWidth = 3.5; g.strokeStyle = '#000';
+      g.strokeText(i + 1, x, y); g.fillStyle = '#fff'; g.fillText(i + 1, x, y);
+    });
+  }
+}
+function pmDraw() {
+  if (!PM) return;
+  const cv = PM.cv, g = cv.getContext('2d'), w = cv.clientWidth, h = cv.clientHeight, d = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(w * d) || cv.height !== Math.round(h * d)) { cv.width = Math.round(w * d); cv.height = Math.round(h * d); }
+  g.setTransform(d, 0, 0, d, 0, 0); g.fillStyle = '#222'; g.fillRect(0, 0, w, h);
+  pmScene(g, PM.view);
+  const drag = PM.drag;
+  if (drag) { // magnifier, in the top corner away from the finger
+    const p = drag.get(), R = Math.max(40, Math.min(72, h * 0.22)), X = drag.at[0] < w / 2 ? w - R - 10 : R + 10, Y = R + 10;
+    let z = Math.max(PM.view.s * 3, 0.8);
+    if (pmDotStep() && pmModel()) { // big enough to see the dot's edge against the whole hole
+      const m = pmModel(), c = m.grid(p), e = m.px([c[0] + PM.dia / pmSq().w, c[1]]), px = Math.hypot(e[0] - p[0], e[1] - p[1]);
+      z = Math.max(PM.view.s * 1.5, 2 * R / (2.5 * px));
+    }
+    g.save(); g.beginPath(); g.arc(X, Y, R, 0, 7); g.clip(); g.fillStyle = '#222'; g.fillRect(X - R, Y - R, 2 * R, 2 * R);
+    pmScene(g, { s: z, x: X - p[0] * z, y: Y - p[1] * z }, true);
+    g.beginPath(); g.moveTo(X - 9, Y); g.lineTo(X + 9, Y); g.moveTo(X, Y - 9); g.lineTo(X, Y + 9);
+    g.lineWidth = 4; g.strokeStyle = '#000'; g.stroke(); g.lineWidth = 1.5; g.strokeStyle = '#fff'; g.stroke(); g.restore();
+    g.beginPath(); g.arc(X, Y, R, 0, 7); g.lineWidth = 3; g.strokeStyle = '#fff'; g.stroke();
+  }
+}
+
+/* -- the controls under the photo -- */
+function pmPanel() {
+  const el = PM.el, M = PM.M, m = pmModel(), dots = pmDotStep(), step = PM.step, id = (s) => $('#' + s, el);
+  id('pm-title').textContent = `Step ${step} of ${PM.pistol ? 2 : 3}`;
+  $('[data-pm=undo]', el).disabled = !PM.undo.length;
+  id('pm-size').hidden = step !== 1 || PM.bend;
+  id('pm-w').textContent = PM.W; id('pm-h').textContent = PM.H;
+  id('pm-tools').hidden = step !== 1;
+  id('pm-bend').hidden = !m;
+  id('pm-bend').textContent = PM.bend ? 'Done bending' : 'Bend the grid';
+  $('[data-pm=rotate]', el).hidden = PM.bend;
+  id('pm-nudge').hidden = !pmNudgeTarget();
+  id('pm-res').hidden = !dots;
+  id('pm-back').hidden = step === 1;
+  let msg;
+  if (step === 1) {
+    if (PM.bend) msg = 'Drag blue crossings onto the printed ones, nearest the group first. Skip any where you can’t see the printed lines.';
+    else if (M.c.length < 4) msg = `Mark 4 grid corners around the group, in any order. Press, slide until the magnifier is on the crossing, then lift. ${M.c.length} of 4.`;
+    else if (!m) msg = 'Those corners don’t make a rectangle. Drag one, or tap Undo.';
+    else msg = 'Set how many squares it covers. The blue grid should sit on the printed one. Drag or nudge a corner to fix it, or bend the grid if the lines curve.';
+  } else if (!dots) msg = M.aim ? 'Drag or nudge the marker until it is on the middle of the bullseye.' : 'Mark your point of aim: the middle of the bullseye itself, even if it is off the grid. Press, slide, then lift.';
+  else {
+    const left = M.dots.filter((d) => d && !d.on).length;
+    msg = left ? `Drag each dot onto its hole. ${left} left. Pinch to zoom.` : `All dots placed. Each is the bullet’s real size (${PM.dia}"), so it should match its hole.`;
+  }
+  id('pm-msg').textContent = msg;
+  const sq = pmSq();
+  id('pm-sq').textContent = sq.w === 1 && sq.h === 1 ? 'Squares: 1.00" (this session).' : `Squares: ${sqText(sq)} (this session).`;
+  const pts = dots ? pmPoints() : [], f = pmFar(pts);
+  const ready = step === 1 ? !!m : dots ? !!m && pmAllOn() && pts.length >= (PM.pistol ? 2 : 1) : !!M.aim;
+  id('pm-next').textContent = dots ? 'Use these' : 'Next';
+  id('pm-next').disabled = !ready;
+  if (dots) {
+    const v = f ? f.d + (PM.pistol ? PM.dia : 0) : NaN;
+    id('pm-es').textContent = fin(v) ? v.toFixed(3) + '"' : '—';
+    id('pm-moa').textContent = fmt(moa(v, num($('#f-dist', PM.form).value)), 2);
+    const chk = id('pm-chk'), out = pts.filter((p) => p.outside).map((p) => p.i + 1), lines = [];
+    let cls = 'muted';
+    const man = PM.pistol ? null : num(id('pm-man').value);
+    if (pmMismatch(f)) { cls = 'warn'; lines.push(`Your ${man.toFixed(3)}" and the photo differ by ${Math.abs(man - f.d).toFixed(3)}". Check dots ${f.a + 1} and ${f.b + 1}. You can still use these.`); }
+    else if (man !== null && f && pmAllOn()) lines.push(`Matches your ${man.toFixed(3)}" within ${photoTol()}".`);
+    if (out.length) { cls = 'warn'; lines.push(`Dot ${out.join(', ')} is outside the marked rectangle, so it is less accurate.`); }
+    if (PM.pistol && f) lines.push(`${f.d.toFixed(3)}" center to center, plus the ${PM.dia}" bullet.`);
+    chk.className = cls; chk.textContent = lines.join(' ');
+    const rm = id('pm-rm');
+    rm.disabled = !M.dots.some(Boolean);
+    rm.textContent = PM.sel >= 0 && M.dots[PM.sel] ? `Remove dot ${PM.sel + 1}` : 'Remove last dot';
+  }
+}
+const pmRefresh = () => { pmPanel(); pmDraw(); };
+
+function pmUse() {
+  const form = PM.form, pts = pmPoints(), f = pmFar(pts), byShot = [];
+  pts.forEach((p) => { byShot[p.i] = p; });
+  const had = PM.pistol ? $('#f-size', form).value.trim() !== '' : $$('.sx, .sy', form).some((i) => i.value.trim() !== '');
+  if (had && !confirm(PM.pistol ? 'Replace the group size already entered?' : 'Replace the X/Y already entered? Velocities are not touched.')) return;
+  const count = PM.M.dots.length, keep = { form, base: PM.base, rot: PM.rot, W: PM.W, H: PM.H, M: PM.M, undo: PM.undo };
+  if (PM.pistol) {
+    if (count > $$('#shots tr', form).length) { // an extra dot is an extra shot, with no velocity
+      const n = $('#f-nshots', form); n.value = count; n.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    $('#f-size', form).value = (f.d + PM.dia).toFixed(3);
+    $('#f-size', form).dispatchEvent(new Event('input', { bubbles: true }));
+  } else {
+    const body = $('#shots', form);
+    while (body.rows.length < count) body.insertAdjacentHTML('beforeend', shotRow(body.rows.length));
+    $$('#shots tr', form).forEach((tr, i) => { // only X and Y are written: velocities are never changed or moved
+      const p = byShot[i];
+      $('.sx', tr).value = p ? p.x.toFixed(3) : '';
+      $('.sy', tr).value = p ? p.y.toFixed(3) : '';
+    });
+    const man = $('#pm-man', PM.el).value.trim();
+    if (man) $('#f-esm', form).value = man;
+    body.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  pmLast = keep;
+  photoClose();
+  toast('Filled in. Check it, then tap Save group.');
+}
+
+function pmRotate() {
+  pmSnap();
+  const turn = ([x, y]) => [PM.img.height - y, x], M = PM.M;
+  M.c = M.c.map(turn);
+  if (M.aim) M.aim = turn(M.aim);
+  M.dots.forEach((d) => { if (d) d.p = turn(d.p); });
+  const pins = {};
+  for (const [k, p] of Object.entries(M.pins)) { const [i, j] = k.split(',').map(Number); pins[(PM.H - j) + ',' + i] = turn(p); }
+  M.pins = pins;
+  [PM.W, PM.H] = [PM.H, PM.W];
+  PM.rot = (PM.rot + 1) % 4;
+  PM.img = pmRotated(PM.base, PM.rot);
+  PM.selP = null;
+  pmPanel(); pmFitStep(); pmDraw();
+}
+
+function pmButton(a) {
+  const M = PM.M;
+  if (a === 'cancel') { if (pmMayDiscard()) photoClose(); return; }
+  if (a === 'undo') {
+    if (!PM.undo.length) return;
+    const turned = pmRestore();
+    if (PM.sel >= M.dots.length) PM.sel = -1;
+    if (PM.bend && !pmModel()) PM.bend = false;
+    if (PM.step > 1 && !pmModel()) return pmGo(1);
+    if (pmDotStep()) { if (!PM.pistol && !PM.M.aim) return pmGo(2); if (!PM.M.dots.length) pmPark(); }
+    pmPanel(); if (turned) pmFitStep(); return pmDraw();
+  }
+  if (a === 'back') return pmGo(PM.step - 1);
+  if (a === 'next') return pmDotStep() ? pmUse() : pmGo(PM.step + 1);
+  if (a === 'rotate') return pmRotate();
+  if (a === 'bend') { PM.bend = !PM.bend; PM.selP = null; PM.selC = -1; }
+  else if (/^[wh][+-]$/.test(a)) {
+    const k = a[0] === 'w' ? 'W' : 'H', v = Math.max(1, Math.min(12, PM[k] + (a[1] === '+' ? 1 : -1)));
+    if (v === PM[k]) return;
+    pmSnap(); M.pins = {}; PM[k] = v;
+  } else if (a === 'add') {
+    let i = M.dots.findIndex((d) => !d); // a removed shot gets its dot back first
+    if (i < 0) i = M.dots.length;
+    if (i >= 30) return toast('30 shots is the most one group can take');
+    pmSnap(); M.dots[i] = { p: pmParkAt(PM.W / 2), on: false }; PM.sel = i;
+  } else if (a === 'rm') {
+    let i = PM.sel >= 0 && M.dots[PM.sel] ? PM.sel : -1;
+    if (i < 0) M.dots.forEach((d, k) => { if (d) i = k; });
+    if (i < 0) return;
+    pmSnap(); M.dots[i] = null; PM.sel = -1;
+    while (M.dots.length > PM.rows && !M.dots[M.dots.length - 1]) M.dots.pop(); // drop extra dots; the form's own shots keep their places
+  }
+  pmRefresh();
+}
+
+/* -- touch: drag a handle, press-slide-lift to place, pan, pinch -- */
+function pmWire() {
+  const me = PM, cv = me.cv;
+  const at = (e) => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  const photo = ([x, y]) => [(x - me.view.x) / me.view.s, (y - me.view.y) / me.view.s];
+  const inside = (p) => [Math.max(0, Math.min(me.img.width, p[0])), Math.max(0, Math.min(me.img.height, p[1]))];
+  const onPhoto = (p) => p[0] >= 0 && p[1] >= 0 && p[0] <= me.img.width && p[1] <= me.img.height;
+  const span = () => { const [a, b] = [...me.ptr.values()]; return { d: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] }; };
+  const zoom = (k, c) => {
+    const min = Math.min(cv.clientWidth / me.img.width, cv.clientHeight / me.img.height) * 0.8, v = me.view;
+    const s = Math.max(min, Math.min(12, v.s * k)); k = s / v.s;
+    me.view = { s, x: c[0] - (c[0] - v.x) * k, y: c[1] - (c[1] - v.y) * k };
+  };
+  const hit = (a) => { // the handle nearest the finger, if close enough
+    const L = [];
+    if (me.step === 1 && me.bend && pmModel()) pmCrossings().forEach((k) => { const o = pmPin(k); L.push({ ...o, p: o.get(), r: 26, k }); });
+    else if (me.step === 1) me.M.c.forEach((p, i) => L.push({ ...pmCorner(i), p, r: 32, c: i }));
+    else if (pmDotStep()) me.M.dots.forEach((d, i) => { if (d) L.push({ p: d.p, r: 30, i, get: () => me.M.dots[i].p, set: (v) => { me.M.dots[i].p = v; me.M.dots[i].on = true; } }); });
+    else if (me.M.aim) L.push({ ...pmAim(), p: me.M.aim, r: 36 });
+    let best = null;
+    for (const o of L) {
+      const d = Math.hypot(o.p[0] * me.view.s + me.view.x - a[0], o.p[1] * me.view.s + me.view.y - a[1]);
+      // overlapping dots: the selected one stays on top
+      if (d <= o.r && (!best || d < best.d - 0.5 || (Math.abs(d - best.d) <= 0.5 && o.i === me.sel))) best = { ...o, d };
+    }
+    return best;
+  };
+  const placing = () => !me.bend && (me.step === 1 ? me.M.c.length < 4 : !pmDotStep() && !me.M.aim);
+  const cancelDrag = () => { if (me.drag && me.drag.moved) pmRestore(); me.drag = null; };
+
+  cv.addEventListener('pointerdown', (e) => {
+    try { cv.setPointerCapture(e.pointerId); } catch (err) { /* capture is a nicety */ }
+    const a = at(e); me.ptr.set(e.pointerId, a);
+    if (me.ptr.size === 2) { cancelDrag(); me.pan = null; me.pinch = span(); pmRefresh(); return; } // second finger: cancel the move, zoom or pan instead
+    if (me.ptr.size > 2) return;
+    const h = hit(a);
+    if (h) {
+      const p = photo(a);
+      me.drag = { get: h.get, set: h.set, at: a, start: a, off: [h.p[0] - p[0], h.p[1] - p[1]], moved: false };
+      if (h.i !== undefined) me.sel = h.i;
+      if (h.c !== undefined) me.selC = h.c;
+      if (h.k) me.selP = h.k;
+      pmRefresh();
+    } else if (placing() && onPhoto(photo(a))) { // the point follows the finger under the magnifier until it lifts
+      pmSnap();
+      const p = photo(a);
+      if (me.step === 1) me.selC = me.M.c.push(p) - 1; else me.M.aim = p;
+      me.drag = { ...pmNudgeTarget(), at: a, start: a, off: [0, 0], moved: true };
+      pmRefresh();
+    } else me.pan = { a, moved: false };
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (!me.ptr.has(e.pointerId)) return;
+    const a = at(e), old = me.ptr.get(e.pointerId); me.ptr.set(e.pointerId, a);
+    if (me.pinch) {
+      if (me.ptr.size < 2) return;
+      const n = span(); zoom(n.d / me.pinch.d, me.pinch.m);
+      me.view.x += n.m[0] - me.pinch.m[0]; me.view.y += n.m[1] - me.pinch.m[1];
+      me.pinch = n; pmDraw(); return;
+    }
+    const drag = me.drag;
+    if (drag) {
+      if (!drag.moved) { if (Math.hypot(a[0] - drag.start[0], a[1] - drag.start[1]) < 3) return; pmSnap(); drag.moved = true; }
+      const p = photo(a); drag.at = a; drag.set(inside([p[0] + drag.off[0], p[1] + drag.off[1]])); pmRefresh(); return;
+    }
+    const pan = me.pan;
+    if (pan) {
+      if (!pan.moved && Math.hypot(a[0] - pan.a[0], a[1] - pan.a[1]) < 8) return;
+      pan.moved = true; me.view.x += a[0] - old[0]; me.view.y += a[1] - old[1]; pmDraw();
+    }
+  });
+  const up = (e) => {
+    if (me.off || !me.ptr.delete(e.pointerId)) return;
+    if (e.type === 'pointercancel') cancelDrag();
+    if (me.pinch) {
+      if (me.ptr.size < 2) { me.pinch = null; me.pan = me.ptr.size ? { a: [...me.ptr.values()][0], moved: true } : null; }
+      return;
+    }
+    me.drag = null; me.pan = null; pmRefresh();
+  };
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', up);
+  // otherwise a quick slide on the photo can swallow the next button tap
+  for (const t of ['touchstart', 'touchmove', 'touchend']) cv.addEventListener(t, (e) => e.preventDefault(), { passive: false });
+  cv.addEventListener('wheel', (e) => { e.preventDefault(); zoom(Math.exp(-e.deltaY * 0.0015), at(e)); pmDraw(); }, { passive: false });
+
+  me.el.addEventListener('click', (e) => {
+    const n = e.target.closest('[data-n]');
+    if (n) {
+      const t = pmNudgeTarget(); if (!t) return;
+      pmSnap();
+      const [x, y] = n.dataset.n.split(',').map(Number), p = t.get();
+      t.set(inside([p[0] + x / me.view.s, p[1] + y / me.view.s]));
+      pmRefresh(); return;
+    }
+    const b = e.target.closest('[data-pm]');
+    if (b && !b.disabled) pmButton(b.dataset.pm);
+  });
+  const man = $('#pm-man', me.el);
+  if (man) man.addEventListener('input', pmRefresh);
+  me.ro = new ResizeObserver(() => pmDraw());
+  me.ro.observe(cv);
+}
+
 /* ---------- sessions ---------- */
 function sessionForm(rid, se) {
+  const kept = se ? se.sq : lastSquare(); // "No" keeps this square size
   formDialog(se ? 'Edit session' : 'New session', [
     { k: 'date', label: 'Date (YYYY-MM-DD)', req: true },
     { k: 'fouling', label: 'Fouling shots this session', type: 'num' },
     { k: 'temp', label: 'Temp (F)', type: 'num' },
-    { k: 'wind', label: 'Wind / conditions' }
+    { k: 'wind', label: 'Wind / conditions' },
+    { k: 'target', type: 'target', current: kept, keepLabel: se ? 'Keeping this session as it is' : 'Keeping the last session’s size' }
   ], se ? { ...se } : { date: today(), fouling: 0 }, async (v) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(v.date)) { toast('Date must be YYYY-MM-DD'); throw new Error('bad date'); }
     const s = { ...(se || { id: uid(), rifleId: rid, ts: Date.now() }), date: v.date, fouling: v.fouling ?? 0, temp: v.temp, wind: v.wind };
+    let sq = kept;
+    if (v.target.changed) {
+      const r = Measure.squareSize(v.target.m);
+      sq = r.w.n || r.h.n ? { w: r.w.size, h: r.h.size } : null;
+    }
+    if (sq) s.sq = { w: sq.w, h: sq.h }; else delete s.sq;
     await put('sessions', s);
     if (!se) location.hash = '#/add/' + s.id; // straight into the first group
   }, se ? async () => {
@@ -1868,6 +2410,9 @@ function viewSettings() {
     <h2>PREFERENCES</h2>
     <div class="f"><label class="lbl" for="pref-dist">Main-screen best load distance (yards)</label><input class="in m" id="pref-dist" inputmode="numeric" value="${bestDist()}"></div>
     <div class="muted">The firearm page shows the best rifle load at this distance. Every distance is on the Best Loads page.</div>
+    <h2>PHOTO MEASURING</h2>
+    <div class="f"><label class="lbl" for="pm-tol">Warn when photo ES and manual ES differ by more than (in)</label><input class="in m" id="pm-tol" inputmode="decimal" value="${photoTol()}"></div>
+    <div class="muted">Rifle groups only. It warns, it never blocks saving. Photos are never stored, in the app or in the backup.</div>
     <h2>BACKUP</h2>
     <div class="muted">Data lives only on this device. Export a JSON file to back up or move it to another device.</div>
     <div class="grid2"><button class="btn dark" data-act="export">Export data</button><button class="btn dark" data-act="share">Share backup</button></div>
@@ -1957,7 +2502,7 @@ function render() {
       else if (byId('rifles', p[1])) { navTo('#/rifle/' + p[1], true); toast('Start a session first'); }
       else viewHome();
     }
-    else if (p[0] === 'edit') { const g = byId('groups', p[1]); if (g && isArch(g.rifleId)) { navTo('#/group/' + g.id, true); toast('Archived firearm: restore it to add or edit'); } else if (g) viewGroupForm(g.rifleId, g.id); else viewHome(); }
+    else if (p[0] === 'edit') { const g = byId('groups', p[1]); if (g && isArch(g.rifleId)) { navTo('#/group/' + g.id, true); toast('Archived firearm: restore it to add or edit'); } else if (g) { viewGroupForm(g.rifleId, g.id); if (q.get('photo')) photoShortcut(); } else viewHome(); }
     else if (p[0] === 'group') viewGroup(p[1]);
     else if (p[0] === 'settings') viewSettings();
     else viewHome();
@@ -1997,7 +2542,7 @@ function initUpdates() {
   let reloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloading && updateWorker) { reloading = true; location.reload(); } });
 }
-window.addEventListener('hashchange', () => { trackNav(); render(); });
+window.addEventListener('hashchange', () => { photoDrop(); trackNav(); render(); });
 
 document.addEventListener('click', (e) => {
   const up = e.target.closest('a[data-up]');
@@ -2047,6 +2592,10 @@ document.addEventListener('click', (e) => {
   else if (a === 'export') exportData();
   else if (a === 'share') shareBackup();
   else if (a === 'import') $('#imp').click();
+  else if (a === 'pm-open') photoStart();
+  else if (a === 'pm-take') $('#pm-cam').click();
+  else if (a === 'pm-choose') $('#pm-pick').click();
+  else if (a === 'pm-again') photoAgain();
   else if (a === 'add-shot') { const tb = $('#shots'); tb.insertAdjacentHTML('beforeend', shotRow(tb.rows.length)); $$('#shots tr:last-child .sv')[0].focus(); }
   else if (a === 'rm-shot') { const tb = $('#shots'); if (tb.rows.length > 1) { tb.deleteRow(-1); preview(); } }
   else if (a === 'sign') {
@@ -2106,6 +2655,7 @@ document.addEventListener('keydown', (e) => {
 });
 document.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.item[data-act]')) { e.preventDefault(); e.target.click(); } });
 document.addEventListener('change', (e) => {
+  if (e.target.id === 'pm-cam' || e.target.id === 'pm-pick') { const f = e.target.files[0]; e.target.value = ''; if (f) photoFile(f); return; }
   const k = e.target.dataset && e.target.dataset.filter;
   if (k) { F[k] = e.target.value; viewAllKeepScroll(); }
   if (e.target.id === 'best-thin') { showThin = e.target.checked; viewAllKeepScroll(); }
@@ -2128,6 +2678,7 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'ib-allcase') { IB.all = e.target.checked; viewAllKeepScroll(); }
   if (e.target.id === 'ib-deduct') { IB.deduct = e.target.checked; const s = $('#ib-sum'); if (s) s.innerHTML = ibSummaryHtml(ibLines(), 'Summary'); }
   if (e.target.id === 'inv-low') { const n = num(e.target.value); put('prefs', { id: 'inv', low: n !== null && n >= 0 ? Math.round(n) : 200 }).then(() => { e.target.value = lowLimit(); }); }
+  if (e.target.id === 'pm-tol') { const n = num(e.target.value); put('prefs', { id: 'photo', tol: n !== null && n >= 0 ? n : 0.05 }).then(() => { e.target.value = photoTol(); }); }
   if (e.target.id === 'pref-dist') {
     const n = num(e.target.value);
     S.cfg.bestDist = n !== null && n > 0 ? Math.round(n) : 100;
