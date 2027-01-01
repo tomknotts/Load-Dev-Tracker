@@ -151,3 +151,14 @@ test('pistol: no aim point needed for the ES', () => {
   const got = measure(M.model(RECT.map(camera), W, H), camera, HOLES, SQ, null);
   close(es(got), trueEs(HOLES), 1e-6);
 });
+
+test('ES check: warns only when the gap is more than the tolerance', () => {
+  close(M.esGap(1.2, 1.1, 0.05), 0.1, 1e-12);
+  close(M.esGap(1.1, 1.2, 0.05), 0.1, 1e-12); // either way round
+  assert.equal(M.esGap(1.15, 1.1, 0.05), null); // exactly on the limit is fine
+  assert.equal(M.esGap(1.1, 1.1, 0), null);
+  for (const blank of [null, undefined, NaN]) {
+    assert.equal(M.esGap(1.1, blank, 0.05), null);
+    assert.equal(M.esGap(blank, 1.1, 0.05), null);
+  }
+});

@@ -127,6 +127,13 @@ const Measure = (() => {
     return r;
   }
 
+  // How far the measured ES is from the hand-measured one, when that is more than tol (exactly tol is fine). null = no warning, or nothing to compare.
+  function esGap(es, manual, tol) {
+    if (!Number.isFinite(es) || !Number.isFinite(manual)) return null;
+    const d = Math.abs(es - manual);
+    return d > tol + 1e-9 ? d : null;
+  }
+
   /* Real size of one printed square, from the target check: 8 entries, "across, down" for each corner in turn, each the
      length of 6 squares in inches. Blanks are skipped, values outside 5.5 to 6.5 are ignored, across and down are averaged
      separately, and a direction with nothing usable is exactly 1.00". spread = largest difference between corners. */
@@ -153,6 +160,6 @@ const Measure = (() => {
     return { x: (g[0] - a[0]) * sq.w, y: (g[1] - a[1]) * sq.h, outside: g[0] < -1e-6 || g[0] > w + 1e-6 || g[1] > 1e-6 || g[1] < -h - 1e-6 };
   }
 
-  return { homography, sortCorners, usable, model, farthest, squareSize, inches };
+  return { homography, sortCorners, usable, model, farthest, esGap, squareSize, inches };
 })();
 if (typeof module !== 'undefined') module.exports = Measure;

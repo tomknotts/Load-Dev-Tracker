@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = 'v26'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
+const APP_VERSION = 'v27'; // keep in step with CACHE in sw.js (shown in Settings > About so you can tell which copy a browser is running)
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -537,6 +537,15 @@ function rifleForm(r) {
   } : null);
 }
 
+/* Saved rifle groups: warns while the calculated ES and the manual ES differ by more than the tolerance in Settings. Worked out each time the
+   group is shown, never stored, so correcting either number clears it. It is not an Issue: Include, averages and rankings are untouched. */
+function esCheck(g) {
+  if (isPistol(g.rifleId)) return null;
+  const pts = g.shots.map((p, i) => ({ x: p.x, y: p.y, i })).filter((p) => fin(p.x) && fin(p.y));
+  const f = Measure.farthest(pts), d = f && Measure.esGap(f.d, g.esManual, photoTol());
+  return d ? { d, es: f.d, a: pts[f.i].i, b: pts[f.j].i } : null;
+}
+const esCheckText = (g, c) => `Your manual ES is ${fmt(g.esManual)}" and the X/Y give ${fmt(c.es)}", a difference of ${fmt(c.d)}". Check shots ${c.a + 1} and ${c.b + 1}, or the manual reading.`;
 const comboHref = (c) => `#/combo/${c.groups[0].rifleId}/${encodeURIComponent(c.key)}`;
 // Pistol groups have no X/Y, so their card shows the manual group size (and its MOA) plus velocity stats instead of mean radius / ES.
 function groupCardPistol(g, s, showSess, hl) {
@@ -549,7 +558,7 @@ function groupCard(g, showSess, hl) {
   const s = gstats(g);
   if (isPistol(g.rifleId)) return groupCardPistol(g, s, showSess, hl);
   return `<a class="card ${g.issue === true ? 'flag' : g.include === false ? 'excl' : ''}${hl ? ' hl' : ''}" href="#/group/${g.id}">
-    <div class="row sb"><b>${esc(nm('powders', g.powderId))} ${g.charge} gn</b><span class="row" style="gap:6px">${hl ? '<span class="tag g">from here</span>' : ''}${g.issue === true ? '<span class="tag r">Issue</span>' : g.include === false ? '<span class="tag a">Excluded</span>' : ''}${g.reference ? '<span class="tag g">Ref</span>' : ''}</span></div>
+    <div class="row sb"><b>${esc(nm('powders', g.powderId))} ${g.charge} gn</b><span class="row" style="gap:6px">${hl ? '<span class="tag g">from here</span>' : ''}${esCheck(g) ? '<span class="tag a">Check ES</span>' : ''}${g.issue === true ? '<span class="tag r">Issue</span>' : g.include === false ? '<span class="tag a">Excluded</span>' : ''}${g.reference ? '<span class="tag g">Ref</span>' : ''}</span></div>
     <div class="muted">${showSess && sessOf(g) ? esc(sessionLabel(sessOf(g))) + ' · ' : ''}${esc(bl(g.bulletId))} · ${esc(nm('primers', g.primerId))} · ${g.jump} thou · ${fin(g.distance) ? g.distance + ' yd' : 'no distance'} · RSC ${roundsSinceClean(g) ?? '—'}</div>
     <div class="grid4"><div><div class="lbl">MR</div><span class="mono v">${fmt(s.mr)}</span></div><div><div class="lbl">MR MOA</div><span class="mono v">${fmt(moa(s.mr, g.distance), 2)}</span></div><div><div class="lbl">ES</div><span class="mono v">${fmt(s.es)}</span></div><div><div class="lbl">Shots</div><span class="mono v">${s.total}</span></div></div></a>`;
 }
@@ -1454,7 +1463,7 @@ function histForm(rid, h) {
   h ? async () => { if (!confirm('Delete this entry?')) return false; await del('hist', h.id); return true; } : null);
 }
 
-function plotSVG(g, s) {
+function plotSVG(g, s, ec) { // ec = the ES check, when it warns: a line joins the two shots to look at
   const pts = g.shots.filter((p) => fin(p.x) && fin(p.y));
   if (!pts.length) return '';
   let E = Math.max(0.5, ...pts.map((p) => Math.max(Math.abs(p.x), Math.abs(p.y)))) * 1.15;
@@ -1466,6 +1475,7 @@ function plotSVG(g, s) {
     ${rings.map((r) => `<circle cx="0" cy="0" r="${r}" fill="none" style="stroke:var(--line)" stroke-width="${E / 200}"/>`).join('')}
     <line x1="${-E}" y1="0" x2="${E}" y2="0" style="stroke:var(--line2)" stroke-width="${E / 200}"/><line x1="0" y1="${-E}" x2="0" y2="${E}" style="stroke:var(--line2)" stroke-width="${E / 200}"/>
     ${pts.map((p, i) => `<circle cx="${p.x}" cy="${-p.y}" r="${rad}" style="fill:var(--accent);fill-opacity:.45;stroke:var(--accent-text)" stroke-width="${E / 250}"/><text x="${p.x}" y="${-p.y + E / 60}" font-size="${E / 22}" text-anchor="middle" style="fill:var(--ink)">${g.shots.indexOf(p) + 1}</text>`).join('')}
+    ${ec ? `<line x1="${g.shots[ec.a].x}" y1="${-g.shots[ec.a].y}" x2="${g.shots[ec.b].x}" y2="${-g.shots[ec.b].y}" style="stroke:var(--amber)" stroke-width="${E / 90}" stroke-dasharray="${E / 30}"/>` : ''}
     ${s.cx !== null ? `<path d="M${s.cx - E / 25} ${-s.cy}H${s.cx + E / 25}M${s.cx} ${-s.cy - E / 25}V${-s.cy + E / 25}" style="stroke:var(--red)" stroke-width="${E / 90}"/>` : ''}
     <circle cx="0" cy="0" r="${E / 60}" style="fill:var(--ink)"/></svg>
     <div class="muted">Plot: rings every 0.25" from point of aim · red cross = group center · circles drawn at bullet diameter.</div>`;
@@ -1507,7 +1517,7 @@ function viewGroup(gid) {
   const g = byId('groups', gid);
   if (!g) return viewHome();
   if (isPistol(g.rifleId)) return viewGroupPistol(g);
-  const s = gstats(g);
+  const s = gstats(g), ec = esCheck(g);
   const se = sessOf(g) || {};
   bar(back('#/session/' + g.sessionId + '?g=' + gid, 'Session'), 'Group · ' + gdate(g), isArch(g.rifleId) ? '' : `<a class="r" href="#/edit/${gid}">Edit</a>`, g.rifleId);
   const sess = groupsOf(g.sessionId);
@@ -1516,9 +1526,10 @@ function viewGroup(gid) {
     ${caseLine(g)}
     <div class="row" style="margin-top:6px">${g.include === false ? '<span class="tag a">Excluded from analysis</span>' : '<span class="tag g">Included</span>'}${g.reference ? '<span class="tag g">Reference group</span>' : ''}</div></div>
     ${issueBox(g)}
+    ${ec ? `<div class="card excl"><b>ES doesn't match</b><div>${esCheckText(g, ec)}</div></div>` : ''}
     <div class="hero"><div class="grid2"><div><div class="lbl">Mean radius</div><div class="big mono">${fmt(s.mr)}"</div><div class="mono">${fmt(moa(s.mr, g.distance), 2)} MOA</div></div><div><div class="lbl">ES (center)</div><div class="big mono">${fmt(s.es)}"</div><div class="mono">${fmt(moa(s.es, g.distance), 2)} MOA</div></div></div>
       <div style="opacity:.85;font-size:13px">at ${fin(g.distance) ? g.distance + ' yd' : '— (set a distance to see MOA)'}</div></div>
-    ${plotSVG(g, s)}
+    ${plotSVG(g, s, ec)}
     <div class="card"><div class="lbl">Extreme spread</div>
       <div class="kv"><span>Calculated, center-to-center</span><b>${fmt(s.es)}"</b></div>
       <div class="kv"><span>Calculated, in MOA</span><b>${fmt(moa(s.es, g.distance), 2)}</b></div>
@@ -1818,15 +1829,15 @@ function readShots() {
 }
 function preview() {
   const box = $('#preview'); if (!box) return;
-  const g = { bulletId: $('#f-bullet').value, shots: readShots() };
-  const s = gstats(g);
+  const g = { bulletId: $('#f-bullet').value, shots: readShots(), esManual: num($('#f-esm').value) };
+  const s = gstats(g), ec = esCheck(g);
   box.innerHTML = `<div class="lbl">Live preview</div><div class="grid3">
     <div><div class="lbl">Mean rad</div><span class="mono v">${fmt(s.mr)}"</span></div>
     <div><div class="lbl">ES ctr</div><span class="mono v">${fmt(s.es)}"</span></div>
     <div><div class="lbl">Avg vel</div><span class="mono v">${fin(s.vavg) ? s.vavg.toFixed(0) : '—'}</span></div></div>
     <div class="grid3"><div><div class="lbl">MR MOA</div><span class="mono v">${fmt(moa(s.mr, num($('#f-dist').value)), 2)}</span></div>
     <div><div class="lbl">ES MOA</div><span class="mono v">${fmt(moa(s.es, num($('#f-dist').value)), 2)}</span></div></div>
-    <div class="muted">${s.n} shot${s.n === 1 ? '' : 's'} with X/Y · ${s.vn} with velocity${s.n === 1 ? ' · mean radius needs 2+ shots' : ''}</div>`;
+    <div class="muted">${s.n} shot${s.n === 1 ? '' : 's'} with X/Y · ${s.vn} with velocity${s.n === 1 ? ' · mean radius needs 2+ shots' : ''}</div>${ec ? `<div class="warn">${esCheckText(g, ec)} You can still save.</div>` : ''}`;
 }
 async function saveGroup(rid, gid, g0) {
   const sessionId = $('#f-session').value;
@@ -2013,7 +2024,7 @@ function pmFar(pts) { const f = Measure.farthest(pts); return f ? { d: f.d, a: p
 const pmAllOn = () => PM.M.dots.every((d) => !d || d.on);
 function pmMismatch(f) { // rifle: manual ES is center to center, like the photo ES
   const man = PM.pistol ? null : num($('#pm-man', PM.el).value);
-  return man !== null && f && pmAllOn() && Math.abs(man - f.d) > photoTol() + 1e-9;
+  return man !== null && f && pmAllOn() && Measure.esGap(f.d, man, photoTol()) !== null;
 }
 const pmCrossings = () => { const o = []; for (let j = 0; j <= PM.H; j++) for (let i = 0; i <= PM.W; i++) if ((i % PM.W) || (j % PM.H)) o.push(i + ',' + j); return o; };
 const pmPin = (k) => ({ get: () => { const [i, j] = k.split(',').map(Number); return PM.M.pins[k] || pmModel().px([i, -j]); }, set: (v) => { PM.M.pins[k] = v; } });
@@ -2411,8 +2422,8 @@ function viewSettings() {
     <div class="f"><label class="lbl" for="pref-dist">Main-screen best load distance (yards)</label><input class="in m" id="pref-dist" inputmode="numeric" value="${bestDist()}"></div>
     <div class="muted">The firearm page shows the best rifle load at this distance. Every distance is on the Best Loads page.</div>
     <h2>PHOTO MEASURING</h2>
-    <div class="f"><label class="lbl" for="pm-tol">Warn when photo ES and manual ES differ by more than (in)</label><input class="in m" id="pm-tol" inputmode="decimal" value="${photoTol()}"></div>
-    <div class="muted">Rifle groups only. It warns, it never blocks saving. Photos are never stored, in the app or in the backup.</div>
+    <div class="f"><label class="lbl" for="pm-tol">Warn when calculated ES and manual ES differ by more than (in)</label><input class="in m" id="pm-tol" inputmode="decimal" value="${photoTol()}"></div>
+    <div class="muted">Rifle groups only. It warns on the photo screen and stays on the saved group until the two agree. It never blocks saving or changes averages. Photos are never stored, in the app or in the backup.</div>
     <h2>BACKUP</h2>
     <div class="muted">Data lives only on this device. Export a JSON file to back up or move it to another device.</div>
     <div class="grid2"><button class="btn dark" data-act="export">Export data</button><button class="btn dark" data-act="share">Share backup</button></div>
