@@ -1,10 +1,11 @@
 'use strict';
 // Bump CACHE whenever any shell file changes so installed copies update (and bump APP_VERSION at the top of app.js to match).
-const CACHE = 'loaddev-v25';
+const CACHE = 'loaddev-v26';
 const SHELL = [
   './',
   './index.html',
   './style.css',
+  './measure.js',
   './app.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
@@ -15,7 +16,8 @@ const SHELL = [
 self.addEventListener('install', (e) => {
   // No skipWaiting here: the new version waits until the user taps "Reload & update" (see message handler below),
   // so an update never swaps the app out from under someone mid-entry.
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
+  // cache: 'reload' skips the browser's HTTP cache, so an update can't pick up old copies and get stuck
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((url) => new Request(url, { cache: 'reload' })))));
 });
 
 self.addEventListener('message', (e) => {
