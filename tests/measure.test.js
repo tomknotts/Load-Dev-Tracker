@@ -152,13 +152,17 @@ test('pistol: no aim point needed for the ES', () => {
   close(es(got), trueEs(HOLES), 1e-6);
 });
 
-test('ES check: warns only when the gap is more than the tolerance', () => {
-  close(M.esGap(1.2, 1.1, 0.05), 0.1, 1e-12);
-  close(M.esGap(1.1, 1.2, 0.05), 0.1, 1e-12); // either way round
-  assert.equal(M.esGap(1.15, 1.1, 0.05), null); // exactly on the limit is fine
-  assert.equal(M.esGap(1.1, 1.1, 0), null);
+test('ES check: yellow over one limit, red over the other, exactly on a limit is fine', () => {
+  const gap = (a, b) => M.esGap(a, b, 0.075, 0.25);
+  assert.equal(gap(1, 1), null);
+  assert.equal(gap(1.075, 1), null); // exactly on the yellow limit
+  for (const g of [gap(1.08, 1), gap(1, 1.08)]) { close(g.d, 0.08, 1e-12); assert.equal(g.red, false); } // either way round
+  assert.equal(gap(1.25, 1).red, false); // exactly on the red limit
+  assert.equal(gap(1.26, 1).red, true);
+  assert.equal(gap(10.5, 1.05).red, true); // a slipped decimal point
+  assert.equal(M.esGap(1.3, 1, 0.5, 0.2).red, true); // a red limit below the yellow one still counts
   for (const blank of [null, undefined, NaN]) {
-    assert.equal(M.esGap(1.1, blank, 0.05), null);
-    assert.equal(M.esGap(blank, 1.1, 0.05), null);
+    assert.equal(gap(1.1, blank), null);
+    assert.equal(gap(blank, 1.1), null);
   }
 });

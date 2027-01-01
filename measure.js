@@ -127,11 +127,13 @@ const Measure = (() => {
     return r;
   }
 
-  // How far the measured ES is from the hand-measured one, when that is more than tol (exactly tol is fine). null = no warning, or nothing to compare.
-  function esGap(es, manual, tol) {
+  // How far the measured ES is from the hand-measured one, when that is more than warn or red (exactly on a limit is fine).
+  // { d, red }: red = way out, otherwise a warning. null = close enough, or nothing to compare.
+  function esGap(es, manual, warn, red) {
     if (!Number.isFinite(es) || !Number.isFinite(manual)) return null;
     const d = Math.abs(es - manual);
-    return d > tol + 1e-9 ? d : null;
+    if (d > red + 1e-9) return { d, red: true };
+    return d > warn + 1e-9 ? { d, red: false } : null;
   }
 
   /* Real size of one printed square, from the target check: 8 entries, "across, down" for each corner in turn, each the
